@@ -1,16 +1,18 @@
 [project]
 name = "warden"
-version = "0.2.1"
+version = "0.2.2"
 description = "Per-consumer API keys for Quorum services: grant model, server dependency and access log, calling client, and a CLI over a SOPS file synced to Vault."
 requires-python = ">=3.13"
-dependencies = ["pyyaml==6.0.4"]
+# Ranges, not pins: a service that pins its own pyyaml or httpx must still resolve against this library. The exact
+# versions the tests run on are in [dependency-groups] dev and uv.lock.
+dependencies = ["pyyaml>=6.0.3,<7"]
 
 [project.optional-dependencies]
 # The service side (ServiceAuth, install, enforce): warden.fastapi.
 # prometheus_client is only used when install() is given a registry; it lives here so the client side stays light.
 server = ["fastapi>=0.162.0,<1", "prometheus-client>=0.26.0,<1"]
 # The calling side (WardenAuth): warden.client. Never pulls in FastAPI.
-client = ["httpx==0.29.0"]
+client = ["httpx>=0.29.0,<1"]
 
 [project.scripts]
 warden = "warden.cli:main"

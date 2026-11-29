@@ -563,7 +563,7 @@ wheels = [
 
 [[package]]
 name = "warden"
-version = "0.2.1"
+version = "0.2.2"
 source = { editable = "." }
 dependencies = [
     { name = "pyyaml" },
@@ -592,9 +592,9 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", marker = "extra == 'server'", specifier = ">=0.162.0,<1" },
-    { name = "httpx", marker = "extra == 'client'", specifier = "==0.29.0" },
+    { name = "httpx", marker = "extra == 'client'", specifier = ">=0.29.0,<1" },
     { name = "prometheus-client", marker = "extra == 'server'", specifier = ">=0.26.0,<1" },
-    { name = "pyyaml", specifier = "==6.0.4" },
+    { name = "pyyaml", specifier = ">=6.0.3,<7" },
 ]
 provides-extras = ["server", "client"]
 
