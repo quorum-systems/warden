@@ -40,12 +40,12 @@ jobs:
           uv run ruff format --check .
           uv run mypy src
           uv run pytest -q
-      - name: Each extra installs and imports on its own (a client must never pull in FastAPI)
+      - name: Each extra installs and imports on its own (a client or the MCP guard must never pull in FastAPI)
         run: |
           set -eu
           uv build -q -o dist
           wheel="$(ls dist/*.whl)"
-          for pair in client:client:fastapi server:fastapi:httpx; do
+          for pair in client:client:fastapi server:fastapi:httpx mcp:mcp:fastapi; do
             extra="${pair%%:*}"; rest="${pair#*:}"; module="${rest%%:*}"; absent="${rest#*:}"
             uv venv -q "/tmp/x-${extra}"
             VIRTUAL_ENV="/tmp/x-${extra}" uv pip install -q "${wheel}[${extra}]"

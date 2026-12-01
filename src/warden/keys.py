@@ -58,6 +58,16 @@ class Key:
         return d | {"grants": self.grants}
 
 
+def _check_key(k: Key, prefix: str, declared: frozenset[str]) -> None:
+    """One consumer's entry: a valid name, tokens in the service's prefix, grants the service declares."""
+    if not NAME.match(k.name):
+        raise ValueError(f"bad consumer name {k.name!r}")
+    for t in (k.token, k.previous):
+        if t is not None and not t.startswith(prefix + "_"):
+            raise ValueError(f"token for {k.name} doesn't start with {prefix}_")
+    g.parse(k.grants, declared)
+
+
 @dataclass(frozen=True, slots=True)
 class KeysFile:
     service: str
@@ -84,12 +94,7 @@ class KeysFile:
             raise ValueError("service must be a lowercase name and prefix 2-8 lowercase letters")
         names = [k.name for k in keys]
         for k in keys:
-            if not NAME.match(k.name):
-                raise ValueError(f"bad consumer name {k.name!r}")
-            for t in (k.token, k.previous):
-                if t is not None and not t.startswith(prefix + "_"):
-                    raise ValueError(f"token for {k.name} doesn't start with {prefix}_")
-            g.parse(k.grants, declared)
+            _check_key(k, prefix, declared)
         if len(set(names)) != len(names):
             raise ValueError("duplicate consumer name in keys file")
         return cls(service, prefix, declared, keys)
@@ -109,6 +114,14 @@ class Principal:
 
     name: str
     grants: frozenset[str]
+
+
+def bearer(authorization: str | None) -> str | None:
+    """The token of an `Authorization: Bearer <token>` header value, or None when no bearer credential was presented
+    (absent, another scheme, or an empty token). The one parser behind the HTTP dependency and the MCP guard."""
+    scheme, _, token = (authorization or "").partition(" ")
+    token = token.strip()
+    return token if scheme.lower() == "bearer" and token else None
 
 
 class HashMap:

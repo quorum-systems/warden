@@ -17,6 +17,20 @@ Series (`<service>` is the name passed to install):
   matches), `forbidden` (a known key without the grant). All three exist at 0 from startup. Only HTTP routes are
   counted: the counter is read off the request by the middleware, and a websocket never passes through it.
 
+MCP (`warden.mcp.McpGuard`, `mcp` extra) adds two more series, only when the guard is given the `Metrics` that `install`
+returned, so a service without MCP exports exactly the three above:
+
+* `<service>_mcp_requests_total{method,tool,code}`: every JSON-RPC message the guard saw, authenticated or not. `method`
+  is the JSON-RPC method (`tools/call`, `tools/list`, `server/discover`, ...) or `other`. `tool` is the registered tool
+  name for a `tools/call` that named one, `unknown` for a `tools/call` whose name is not a registered tool (or that was
+  refused before the name was looked at), `none` for every other method; never what the caller typed. `code` is the
+  HTTP-style status the access line carries: 200, 400 (malformed input), 401 (missing or invalid key), 403 (no grant),
+  404 (unknown tool), 500 (the tool raised).
+* `<service>_mcp_request_duration_seconds{method,tool}`: wall time of the same messages.
+
+Refusals feed the same `<service>_auth_failures_total{reason}` as HTTP (`missing`, `unknown`, `forbidden`), so one alert
+covers both surfaces.
+
 Why zero-init: a Prometheus counter does not exist until its first increment, so `rate()` over a series that has never
 fired is empty rather than 0, `increase()` misses the first event after a restart (no previous sample to subtract) and
 `absent()` alerts fire on a healthy service. `auth_failures_total` is seeded for its three fixed reasons. The request
@@ -105,6 +119,11 @@ class Metrics:
             self.auth_failures.labels(reason).inc(0)
         installed[service] = self
 
+    @property
+    def registry(self) -> CollectorRegistry:
+        """The registry these collectors live on, so `warden.mcp` can add its series next to them."""
+        return self._registry
+
     def unregister(self) -> None:
         """Take this install's collectors off its registry."""
         for collector in (self.requests, self.duration, self.auth_failures):
@@ -132,3 +151,51 @@ class Metrics:
                 for code in wanted:
                     self.requests.labels(method, path, code).inc(0)
                 self.duration.labels(path)
+
+
+# registry -> service -> the McpMetrics installed there; apart from `_installed` so an HTTP-only install is untouched.
+_mcp_installed: weakref.WeakKeyDictionary[CollectorRegistry, dict[str, McpMetrics]] = weakref.WeakKeyDictionary()
+
+
+class McpMetrics:
+    """The MCP request series on one registry (see the module docstring). Built by `warden.mcp.McpGuard`; a later guard
+    for the same service on the same registry replaces this one's collectors, as `Metrics` does."""
+
+    def __init__(self, service: str, registry: CollectorRegistry, buckets: Sequence[float] = DEFAULT_BUCKETS) -> None:
+        installed = _mcp_installed.setdefault(registry, {})
+        if service in installed:
+            installed.pop(service).unregister()
+        self._registry = registry
+        self.requests = Counter(
+            f"{service}_mcp_requests_total",
+            "MCP messages by JSON-RPC method, registered tool name and HTTP-style status code.",
+            ["method", "tool", "code"],
+            registry=registry,
+        )
+        self.duration = Histogram(
+            f"{service}_mcp_request_duration_seconds",
+            "Wall time of MCP messages through the warden guard and the tool, by method and registered tool name.",
+            ["method", "tool"],
+            buckets=tuple(buckets),
+            registry=registry,
+        )
+        installed[service] = self
+
+    def unregister(self) -> None:
+        """Take this guard's collectors off its registry."""
+        for collector in (self.requests, self.duration):
+            self._registry.unregister(collector)
+
+    def observe(self, method: str, tool: str, status: int, seconds: float) -> None:
+        """`method` and `tool` must already be bounded (warden.mcp does it): this takes them as given."""
+        self.requests.labels(method, tool, str(status)).inc()
+        self.duration.labels(method, tool).observe(seconds)
+
+    def seed_tools(self, tools: Iterable[str], codes: Iterable[str] = ("200",)) -> None:
+        """Create `tools/call` series at 0 for each registered tool (and the duration series), so a tool nobody has
+        called yet exports 0 rather than nothing. `McpGuard.seal` calls it. Other codes appear on first use."""
+        wanted = tuple(codes)
+        for tool in tools:
+            for code in wanted:
+                self.requests.labels("tools/call", tool, code).inc(0)
+            self.duration.labels("tools/call", tool)
