@@ -70,6 +70,21 @@ class Stack:
             yield client
 
 
+async def _session(client: Callable[[str | None], Client], key: str | None, method: str, *args: Any) -> Any:
+    """Connect with `key` and make one call: one invocation for `pytest.raises` to wrap."""
+    async with client(key) as c:
+        return await getattr(c, method)(*args)
+
+
+async def _call_in_memory(server: Any) -> Any:
+    async with Client(server) as c:  # the in-memory client never gets past the handshake
+        return await c.call_tool("health", {})
+
+
+def _register(guard: McpGuard, name: str) -> Any:
+    return guard.tool(OPS_GRANT, name=name)(lambda: "x")
+
+
 META = {
     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
     "io.modelcontextprotocol/clientCapabilities": {},
@@ -164,8 +179,7 @@ async def test_missing_key_is_refused_before_any_message_is_handled(
     caplog.set_level(logging.INFO, logger="bowdler.access")
     async with stack.serving() as client:
         with pytest.raises(MCPError) as refused:
-            async with client(None) as c:
-                await c.list_tools()
+            await _session(client, None, "list_tools")
     assert refused.value.code == UNAUTHORIZED
     assert stack.ran == []
     lines = access_lines(caplog)
@@ -177,8 +191,7 @@ async def test_missing_key_is_refused_before_any_message_is_handled(
 async def test_invalid_key_is_refused_and_counted_as_unknown(stack: Stack) -> None:
     async with stack.serving() as client:
         with pytest.raises(MCPError) as refused:
-            async with client("bdl_" + "Z" * 43) as c:
-                await c.call_tool("health", {})
+            await _session(client, "bdl_" + "Z" * 43, "call_tool", "health", {})
     assert refused.value.code == UNAUTHORIZED
     assert stack.ran == []
     assert sample(stack.registry, "bowdler_auth_failures_total", reason="unknown") >= 1
@@ -189,8 +202,7 @@ async def test_invalid_key_is_refused_and_counted_as_unknown(stack: Stack) -> No
 async def test_hostile_keys_are_just_unknown(stack: Stack, key: str) -> None:
     async with stack.serving() as client:
         with pytest.raises(MCPError) as refused:
-            async with client(key) as c:
-                await c.list_tools()
+            await _session(client, key, "list_tools")
     assert refused.value.code == UNAUTHORIZED
 
 
@@ -279,8 +291,9 @@ def test_authenticate_reads_exactly_one_bearer_credential(
 def test_no_http_request_means_no_key(stack: Stack) -> None:
     from warden.mcp import _Call  # noqa: PLC0415
 
+    call = _Call(None, "tools/call")
     with pytest.raises(MCPError) as refused:
-        stack.guard.authenticate(_Call(None, "tools/call"), None)
+        stack.guard.authenticate(call, None)
     assert refused.value.code == UNAUTHORIZED
 
 
@@ -289,8 +302,7 @@ async def test_a_call_with_no_http_request_is_refused_it_has_no_key(stack: Stack
         await stack.server.call_tool("health", {})  # what an in-process caller or stdio would be
     assert refused.value.code == UNAUTHORIZED
     with pytest.raises(MCPError):
-        async with Client(stack.server) as c:  # the in-memory client never gets past the handshake
-            await c.call_tool("health", {})
+        await _call_in_memory(stack.server)
     assert stack.ran == []
 
 
@@ -299,8 +311,7 @@ async def test_the_key_is_checked_on_every_request_not_once_per_session(stack: S
         async with client(OPS) as c:
             assert (await c.call_tool("health", {})).data == {"status": "ok"}
         with pytest.raises(MCPError):
-            async with client(None) as c:
-                await c.call_tool("health", {})
+            await _session(client, None, "call_tool", "health", {})
 
 
 # ---- grants -------------------------------------------------------------------------------------------------------
@@ -726,12 +737,12 @@ def test_the_grant_must_be_declared(stack: Stack) -> None:
 )
 def test_tool_names_are_ascii_snake_case(stack: Stack, name: str) -> None:
     with pytest.raises(ValueError, match="must match"):
-        stack.guard.tool(OPS_GRANT, name=name)(lambda: "x")
+        _register(stack.guard, name)
 
 
 def test_duplicate_names_are_refused(stack: Stack) -> None:
     with pytest.raises(ValueError, match="already registered"):
-        stack.guard.tool(OPS_GRANT, name="health")(lambda: "x")
+        _register(stack.guard, "health")
 
 
 def test_read_only_false_is_an_error_not_an_override(stack: Stack) -> None:
