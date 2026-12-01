@@ -84,14 +84,42 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(f"warden: {e.cmd[0]} {e.cmd[1]} failed (exit {e.returncode}): {err}")
 
 
+def _init(a: argparse.Namespace) -> None:
+    if a.file.exists():
+        raise ValueError(f"{a.file} exists")
+    doc = {"service": a.service, "prefix": a.prefix, "grants": a.grants, "keys": []}
+    KeysFile.parse(doc)
+    sops.create(a.file, doc)
+    print(f"Created {a.file}")
+
+
+def _declare(a: argparse.Namespace, keys: list[Key]) -> None:
+    declared = g.parse(a.grants)
+    if g.ALL in declared:
+        raise ValueError("a service declares its grants by name, not *")
+    for k in keys:
+        g.parse(k.grants, declared)
+    sops.set_field(a.file, "grants", a.grants)
+    print(f"Declared {a.grants} in {a.file}. The service's code must declare the same grants.")
+
+
+def _retire(a: argparse.Namespace, keys: list[Key], by_name: dict[str, int]) -> None:
+    if a.name not in by_name or keys[by_name[a.name]].previous is None:
+        raise ValueError(f"{a.name!r} isn't mid-rotation")
+    _save(a.file, by_name[a.name], replace(keys[by_name[a.name]], previous=None))
+    print(f"Retired the previous token of {a.name}. Run `warden sync --apply` to publish.")
+
+
+def _revoke(a: argparse.Namespace, by_name: dict[str, int]) -> None:
+    if a.name not in by_name:
+        raise ValueError(f"no consumer {a.name!r}")
+    sops.unset_item(a.file, by_name[a.name])
+    print(f"Revoked {a.name} in {a.file}. Run `warden sync --apply --prune` to remove it from Vault.")
+
+
 def _run(a: argparse.Namespace) -> None:
     if a.cmd == "init":
-        if a.file.exists():
-            raise ValueError(f"{a.file} exists")
-        doc = {"service": a.service, "prefix": a.prefix, "grants": a.grants, "keys": []}
-        KeysFile.parse(doc)
-        sops.create(a.file, doc)
-        print(f"Created {a.file}")
+        _init(a)
         return
 
     kf = _load(a.file)
@@ -99,27 +127,15 @@ def _run(a: argparse.Namespace) -> None:
     by_name = {k.name: i for i, k in enumerate(keys)}
 
     if a.cmd == "declare":
-        declared = g.parse(a.grants)
-        if g.ALL in declared:
-            raise ValueError("a service declares its grants by name, not *")
-        for k in keys:
-            g.parse(k.grants, declared)
-        sops.set_field(a.file, "grants", a.grants)
-        print(f"Declared {a.grants} in {a.file}. The service's code must declare the same grants.")
+        _declare(a, keys)
     elif a.cmd == "retire":
-        if a.name not in by_name or keys[by_name[a.name]].previous is None:
-            raise ValueError(f"{a.name!r} isn't mid-rotation")
-        _save(a.file, by_name[a.name], replace(keys[by_name[a.name]], previous=None))
-        print(f"Retired the previous token of {a.name}. Run `warden sync --apply` to publish.")
+        _retire(a, keys, by_name)
     elif a.cmd == "list":
         _list(keys, a.show)
     elif a.cmd in ("issue", "grants"):
         _edit(a, kf, keys, by_name)
     elif a.cmd == "revoke":
-        if a.name not in by_name:
-            raise ValueError(f"no consumer {a.name!r}")
-        sops.unset_item(a.file, by_name[a.name])
-        print(f"Revoked {a.name} in {a.file}. Run `warden sync --apply --prune` to remove it from Vault.")
+        _revoke(a, by_name)
     elif a.cmd == "sync":
         _sync(kf, a.mount, a.apply, a.prune)
 
