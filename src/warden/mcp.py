@@ -153,6 +153,16 @@ STATE_KEY = "warden_mcp_principal"
 F = TypeVar("F", bound=Callable[..., Any])
 
 
+def _mcp_metrics(service: str, metrics: Metrics | None, buckets: Sequence[float] | None) -> McpMetrics | None:
+    """The MCP series, built only when the service passed the `Metrics` that `install` returned (prometheus_client is
+    imported on demand, so an HTTP-only service never loads it)."""
+    if metrics is None:
+        return None
+    from warden.metrics import DEFAULT_BUCKETS, McpMetrics  # noqa: PLC0415
+
+    return McpMetrics(service, metrics.registry, buckets or DEFAULT_BUCKETS)
+
+
 class McpGuardError(RuntimeError):
     """The server is not safe to serve: a tool without a grant or a read-only annotation, a resource or prompt, a bad
     name, or the guard not first in the middleware chain. Raised at startup so a bad service never starts."""
@@ -330,11 +340,7 @@ class McpGuard:
         self._keys = auth.keys
         self._declared = auth.declared
         self._metrics = metrics
-        self._mcp_metrics: McpMetrics | None = None
-        if metrics is not None:
-            from warden.metrics import DEFAULT_BUCKETS, McpMetrics  # noqa: PLC0415 - prometheus_client only on demand
-
-            self._mcp_metrics = McpMetrics(service, metrics.registry, buckets or DEFAULT_BUCKETS)
+        self._mcp_metrics = _mcp_metrics(service, metrics, buckets)
         self._access = logging.getLogger(f"{service}.access")
         self._grants: dict[str, str] = {}
         self._warned: set[str] = set()
