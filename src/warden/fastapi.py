@@ -40,7 +40,7 @@ from starlette.responses import Response
 
 from warden import grants as g
 from warden import trace
-from warden.keys import HashMap, Principal
+from warden.keys import HashMap, Principal, bearer
 from warden.metrics import DEFAULT_BUCKETS, UNMATCHED, AuthFailure, Metrics
 
 # No '.' or ':': an id shaped like an IP address would be logged and echoed.
@@ -72,9 +72,8 @@ class ServiceAuth:
 
         # HTTPConnection, not Request: FastAPI supplies it on websocket routes too.
         def dependency(request: HTTPConnection, authorization: Annotated[str | None, Header()] = None) -> Principal:
-            scheme, _, token = (authorization or "").partition(" ")
-            token = token.strip()
-            if scheme.lower() != "bearer" or not token:
+            token = bearer(authorization)
+            if token is None:
                 _refuse(request, 401, "unauthorized", "missing")  # no bearer credential was presented
             who = self.keys.principal(token)
             if who is None:

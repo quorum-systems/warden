@@ -116,6 +116,14 @@ class Principal:
     grants: frozenset[str]
 
 
+def bearer(authorization: str | None) -> str | None:
+    """The token of an `Authorization: Bearer <token>` header value, or None when no bearer credential was presented
+    (absent, another scheme, or an empty token). The one parser behind the HTTP dependency and the MCP guard."""
+    scheme, _, token = (authorization or "").partition(" ")
+    token = token.strip()
+    return token if scheme.lower() == "bearer" and token else None
+
+
 class HashMap:
     """The service side: hashes to consumers, checked in constant time against every entry."""
 

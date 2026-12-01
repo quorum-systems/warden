@@ -19,10 +19,14 @@ extra: pytest is the consumer's own (pinning one here would only fight their pin
 * **Route guard.** `assert_routes_guarded(app, prefix, public)`: every route under the prefix depends on a warden
   `ServiceAuth.require(...)` guard. The same logic as `ServiceAuth.enforce`, usable from a test against a built app, so
   deleting the `enforce` call in app setup is not the only line of defence.
+* **MCP guard.** `assert_mcp_guarded(server, expected=())` (and `assert_mcp_guarded_async`): the FastMCP server has a
+  `warden.mcp.McpGuard`, every tool has a grant and a read-only annotation, no resource or prompt is registered, every
+  `expected` tool exists, and an anonymous call to each tool is refused. Needs the `mcp` extra, imported only inside.
 """
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import re
 from collections.abc import Iterable, Iterator
@@ -35,6 +39,7 @@ import yaml
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
+    from fastmcp import FastMCP
     from prometheus_client import CollectorRegistry
 
 REQUIRED = frozenset({"id", "gap", "owner", "since", "exit"})
@@ -191,3 +196,59 @@ def assert_routes_guarded(app: FastAPI, prefix: str = "/v1", public: Iterable[st
     except RuntimeError as e:
         raise AssertionError(str(e)) from e
     assert not unguarded, f"routes under {prefix} without a warden dependency: {', '.join(unguarded)}"
+
+
+# ---- MCP guard ---------------------------------------------------------------------------------------------------
+
+
+def assert_mcp_guarded(server: FastMCP[Any], expected: Iterable[str] = ()) -> None:
+    """For a service's test suite, on the built production server (not a fixture copy), the MCP twin of
+    `assert_routes_guarded`. Fails, listing every finding together, if:
+
+    * the server has no `warden.mcp.McpGuard`, or it is not the first middleware;
+    * the server has no tools (a typo or an empty import would otherwise pass vacuously);
+    * a tool has no warden grant (it was registered on the server, not through `guard.tool`), a name outside
+      `[a-z][a-z0-9_]{0,62}`, or no `readOnlyHint=True` annotation;
+    * a resource, resource template or prompt is registered (there is no grant model for them);
+    * a name in `expected` is not a tool on the server (pass `warden.mcp.OPS_TOOLS` for the six ops tools).
+
+    Then, only if all of that holds, it calls every tool once with no credentials and fails unless each call is refused
+    with `UNAUTHORIZED`: a tool that ran anonymously proves the guard is not in the path. Refused calls never reach the
+    tool body. Call it from a plain test function; inside a running event loop use `assert_mcp_guarded_async`."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(assert_mcp_guarded_async(server, expected))
+        return
+    raise AssertionError("assert_mcp_guarded was called inside a running event loop: await assert_mcp_guarded_async")
+
+
+async def assert_mcp_guarded_async(server: FastMCP[Any], expected: Iterable[str] = ()) -> None:
+    """`assert_mcp_guarded` for an async test."""
+    from warden.mcp import UNAUTHORIZED, guard_of  # noqa: PLC0415 - keeps FastMCP out of plugin load
+
+    guard = guard_of(server)
+    _check(guard is not None, "the server has no warden MCP guard: build it with warden.mcp.McpGuard")
+    assert guard is not None  # for the type checker; _check raised above
+    names = [t.name for t in await server.list_tools(run_middleware=False)]
+    found = [] if names else ["the server has no tools"]
+    found += await guard.problems()
+    if missing := sorted(set(expected) - set(names)):
+        found.append(f"expected tools missing: {', '.join(missing)}")
+    _check(not found, "MCP server is not guarded: " + "; ".join(found))
+    for name in names:
+        outcome = await _anonymous_call(server, name, UNAUTHORIZED)
+        _check(outcome is None, f"anonymous call to {name!r}: {outcome}")
+
+
+async def _anonymous_call(server: FastMCP[Any], name: str, refused_code: int) -> str | None:
+    """None if the call was refused as unauthenticated, else what happened instead."""
+    from mcp import MCPError  # noqa: PLC0415
+
+    try:
+        await server.call_tool(name, {})
+    except MCPError as e:
+        return None if e.code == refused_code else f"refused with code {e.code}, expected {refused_code}"
+    except Exception as e:  # any other failure means the tool body was reached
+        return f"the tool ran without a key and raised {type(e).__name__}"
+    return "the tool ran without a key"
