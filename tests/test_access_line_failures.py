@@ -148,7 +148,9 @@ def test_a_sub_that_raises_is_warned_about_once_without_any_user_data(
         for _ in range(3):
             stack.person("sub-raises")
     [warning] = warnings(caplog)
-    assert warning.getMessage() == "access line not written (user:RuntimeError); the request was served normally"
+    expected_message = "access line not written (user:RuntimeError); the request was served normally"
+    message = warning.getMessage()
+    assert message == expected_message
     assert "no subject for you" not in caplog.text
 
 
@@ -208,7 +210,9 @@ def test_a_formatter_error_that_a_handler_lets_escape_does_not_become_a_500(
     expected = (200, 200)
     assert (first.status_code, second.status_code) == expected
     [warning] = warnings(caplog)  # one kind, two requests, one warning
-    assert warning.getMessage() == "access line not written (emit:ValueError); the request was served normally"
+    expected_message = "access line not written (emit:ValueError); the request was served normally"
+    message = warning.getMessage()
+    assert message == expected_message
     assert "u-real" not in caplog.text
 
 
