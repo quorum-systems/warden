@@ -12,6 +12,8 @@ from typing import Any
 
 import pytest
 
+from warden.testing import LocalIssuer
+
 pytest_plugins = ["pytester"]  # warden.testing is tested by running pytest on throwaway projects
 
 pytestmark = pytest.mark.skipif(shutil.which("sops") is None, reason="needs sops")
@@ -73,3 +75,9 @@ class FakeVault:
 
     def delete(self, path: str) -> None:
         del self.data[path]
+
+
+@pytest.fixture(scope="session")
+def issuer() -> LocalIssuer:
+    """One throwaway identity provider for the whole session: generating an RSA key is the slow part of a user test."""
+    return LocalIssuer()

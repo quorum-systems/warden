@@ -337,7 +337,7 @@ class McpGuard:
         if any(isinstance(m, _GuardMiddleware) for m in server.middleware):
             raise McpGuardError("this server already has a warden MCP guard")
         self._server = server
-        self._keys = auth.keys
+        self._auth = auth  # not auth.keys: the key map is replaced when its file changes, so it is read per request
         self._declared = auth.declared
         self._metrics = metrics
         self._mcp_metrics = _mcp_metrics(service, metrics, buckets)
@@ -441,7 +441,7 @@ class McpGuard:
         token = bearer(values[0]) if len(values) == 1 else None  # two headers is ambiguous, so it is no credential
         if token is None:
             raise self._refuse(call, 401, "unauthorized", "missing")
-        who = self._keys.principal(token)
+        who = self._auth.authenticate(token)
         if who is None:
             raise self._refuse(call, 401, "unauthorized", "unknown")
         if request is not None:

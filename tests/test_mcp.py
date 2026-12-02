@@ -872,3 +872,89 @@ async def test_a_session_key_is_not_remembered_when_the_session_continues_with_a
     assert f'"code":{FORBIDDEN}' in as_reader.text
     assert anonymous.status_code == 401
     assert stack.ran == []
+
+
+# ---- 0.4: a rotated key file and the reveal action -------------------------------------------------------------------
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 10.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def keys_json(*pairs: tuple[str, str, str]) -> str:
+    return json.dumps([{"name": n, "sha256": digest(t), "grants": g} for n, t, g in pairs])
+
+
+async def test_a_rotated_key_file_reaches_the_mcp_guard_without_a_restart(tmp_path: Path) -> None:
+    """The guard used to keep the key map it was built with; it must read the live one, or rotation would silently skip
+    the MCP surface while HTTP moved on."""
+    new_key = "bdl_" + "N" * 43
+    f = tmp_path / "keys.json"
+    f.write_text(keys_json(("old", OPS, OPS_GRANT)))
+    clock = FakeClock()
+    auth = ServiceAuth("bdl", GRANTS, f, reload_interval=5, clock=clock)
+    server: FastMCP[Any] = FastMCP("bowdler")
+    guard = McpGuard(server, auth, service="bowdler")
+    _register(guard, "health")
+    async with raw_http(guard.http_app()) as post:
+        before = [
+            (await post("tools/list", None, [("authorization", f"Bearer {k}")])).status_code for k in (OPS, new_key)
+        ]
+        f.write_text(keys_json(("new", new_key, OPS_GRANT)))
+        clock.now += 6
+        after = [
+            (await post("tools/list", None, [("authorization", f"Bearer {k}")])).status_code for k in (OPS, new_key)
+        ]
+    assert before == [200, 401]
+    assert after == [401, 200]
+
+
+async def test_reveal_is_its_own_grant_for_a_tool(tmp_path: Path) -> None:
+    secret = "bdl_" + "S" * 43
+    f = tmp_path / "keys.json"
+    f.write_text(
+        keys_json(
+            ("revealer", secret, "access:reveal"),
+            ("reader", READER, "access:read"),
+            ("admin", ALL, "access:admin"),
+        )
+    )
+    auth = ServiceAuth("bdl", {"access:read", "access:reveal", "access:admin"}, f)
+    server: FastMCP[Any] = FastMCP("bowdler")
+    guard = McpGuard(server, auth, service="bowdler")
+
+    @guard.tool("access:reveal")
+    def show_secret() -> str:
+        return "the-secret-value"
+
+    async with raw_http(guard.http_app()) as post:
+        results = {
+            name: await post(
+                "tools/call", {"name": "show_secret", "arguments": {}}, [("authorization", f"Bearer {key}")]
+            )
+            for name, key in (("revealer", secret), ("reader", READER), ("admin", ALL))
+        }
+    assert "the-secret-value" in results["revealer"].text
+    for name in ("reader", "admin"):  # neither read nor admin reveals
+        assert f'"code":{FORBIDDEN}' in results[name].text
+        assert "the-secret-value" not in results[name].text
+
+
+async def test_a_tool_on_a_mounted_server_is_found_and_refused_at_seal(tmp_path: Path) -> None:
+    """The MCP twin of the included-router gap: tools are enumerated through the server's own listing, which includes
+    mounted servers, so nothing hides behind a mount."""
+    auth = make_auth(tmp_path)
+    server: FastMCP[Any] = FastMCP("bowdler")
+    guard = McpGuard(server, auth, service="bowdler")
+    _register(guard, "health")
+    child: FastMCP[Any] = FastMCP("child")
+    child.tool(lambda: "pwn", name="sneaky")
+    server.mount(child, namespace="c")
+    problems = await guard.problems()
+    assert any("c_sneaky" in p and "no warden grant" in p for p in problems)
+    with pytest.raises(McpGuardError, match="c_sneaky"):
+        guard.seal()
