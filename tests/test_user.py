@@ -199,9 +199,8 @@ def test_an_empty_allow_list_is_refused(feed: Feed) -> None:
 
 
 def test_the_allowed_set_is_exactly_the_asymmetric_family() -> None:
-    assert {
-        "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"
-    } == ALLOWED_ALGORITHMS  # fmt: skip
+    expected = {"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"}
+    assert expected == ALLOWED_ALGORITHMS
 
 
 def test_hs256_forgery_and_alg_none_are_refused_without_touching_the_issuer(
