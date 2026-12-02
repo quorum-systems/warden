@@ -208,7 +208,8 @@ def test_a_formatter_error_that_a_handler_lets_escape_does_not_become_a_500(
         first = stack.person("user")
         second = stack.person("user")
     expected = (200, 200)
-    assert (first.status_code, second.status_code) == expected
+    statuses = (first.status_code, second.status_code)
+    assert statuses == expected
     [warning] = warnings(caplog)  # one kind, two requests, one warning
     expected_message = "access line not written (emit:ValueError); the request was served normally"
     message = warning.getMessage()
