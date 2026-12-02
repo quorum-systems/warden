@@ -165,7 +165,9 @@ def _declare(a: argparse.Namespace, keys: list[Key]) -> None:
 def _retire(a: argparse.Namespace, keys: list[Key], by_name: dict[str, int]) -> None:
     if a.name not in by_name or keys[by_name[a.name]].previous is None:
         raise ValueError(f"{a.name!r} isn't mid-rotation")
-    _save(a.file, by_name[a.name], replace(keys[by_name[a.name]], previous=None), _rule(_settings(a)))
+    # dataclasses.replace returns a Key (mypy strict checks it): Sonar S5655 misreads the call and is suppressed.
+    retired = replace(keys[by_name[a.name]], previous=None)  # NOSONAR(S5655)
+    _save(a.file, by_name[a.name], retired, _rule(_settings(a)))
     print(f"Retired the previous token of {a.name}. Run `warden sync --apply` to publish.")
 
 
@@ -206,7 +208,8 @@ def _list(keys: list[Key], show: bool) -> None:
     print(f"{'NAME':<{width}}  {'TOKEN':<{tw}}  {'ROTATING':<8}  " + ("USERS  " if users else "") + "GRANTS")
     for k in keys:
         token = k.token if show else _mask(k.token)
-        flag = f"{'yes' if k.acts_for_users else '':<5}  " if users else ""
+        users_cell = "yes" if k.acts_for_users else ""
+        flag = f"{users_cell:<5}  " if users else ""
         print(f"{k.name:<{width}}  {token:<{tw}}  {'yes' if k.previous else '':<8}  {flag}{k.grants}")
 
 
@@ -222,7 +225,8 @@ def _edit(a: argparse.Namespace, kf: KeysFile, keys: list[Key], by_name: dict[st
     if a.cmd == "grants":
         if old is None:
             raise ValueError(f"no consumer {a.name!r}")
-        _save(a.file, by_name[a.name], replace(old, grants=a.grants, acts_for_users=acts), rule)
+        edited = replace(old, grants=a.grants, acts_for_users=acts)  # NOSONAR(S5655) a Key; Sonar misreads replace
+        _save(a.file, by_name[a.name], edited, rule)
     else:
         key = _issued(a, kf, old, acts)
         _save(a.file, by_name.get(a.name, len(keys)), key, rule)

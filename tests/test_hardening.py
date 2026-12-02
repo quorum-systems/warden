@@ -689,8 +689,9 @@ def test_the_access_line_cannot_carry_a_forged_line_whatever_the_field(
 def test_the_same_sha256_under_two_names_is_refused_with_both_names() -> None:
     entry = {"name": "a", "sha256": sha(GOOD), "grants": "*"}
     raw = json.dumps([entry, entry | {"name": "b"}])
+    declared = frozenset(DECLARED)
     with pytest.raises(ValueError, match="'a' and 'b'"):
-        HashMap.from_json("bdl", raw, frozenset(DECLARED))
+        HashMap.from_json("bdl", raw, declared)
 
 
 def test_the_same_sha256_twice_under_one_name_is_refused_too() -> None:

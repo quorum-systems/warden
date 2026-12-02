@@ -42,7 +42,7 @@ HASH = re.compile(r"^[0-9a-f]{64}$")
 ACTS_FOR_USERS = "acts_for_users"
 # The header a calling service puts an end user's token in (warden.user). Authorization stays the service's own key.
 MAX_KEYMAP_BYTES = 8 * 1024 * 1024  # a map holds ~200 bytes per key: this is tens of thousands of keys
-USER_TOKEN_HEADER = "X-User-Token"  # noqa: S105 - a header name, not a secret
+USER_TOKEN_HEADER = "X-User-Token"  # noqa: S105 - a header name and not a secret
 
 
 # Characters that can forge or reshape a log line or a terminal: C0 and C1 controls (newline, escape, NEL, DEL), and the

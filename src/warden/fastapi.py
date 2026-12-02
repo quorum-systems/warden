@@ -254,7 +254,7 @@ class ServiceAuth:
 
         The user's identity is whatever the *verified token* says. There is no header the calling service can set to
         name a user, by design (see the threat model in the README)."""
-        from warden.user import UserTokenError  # noqa: PLC0415 - the verifier is built, so the extra is installed
+        from warden.user import UserTokenError  # noqa: PLC0415 - the verifier exists so the extra is installed
 
         def dependency(
             request: HTTPConnection,
