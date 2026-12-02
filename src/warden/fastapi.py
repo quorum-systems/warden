@@ -15,13 +15,19 @@ seconds (default 5; 0 turns it off) and a changed file that parses and validates
 doesn't leaves the previous map in force and is logged on `warden.keys` (see `ServiceAuth`).
 
 An end user's token, forwarded by a calling service, is checked by `auth.require_user(verifier)` (see warden.user): the
-route also keeps its `auth.require(grant)`, and the service's key must have `acts_for_users` in its keys file.
+route also keeps its `auth.require(grant)`, and the service's key must have `acts_for_users` in its keys file. Per route
+it takes `max_age_s=` (refuse a token issued too long ago), `unavailable_status=503` (answer an unreachable identity
+provider 503 and not 401) and `header=` (the header the token is read from, `X-User-Token` by default).
 
 The access line (logger `<service>.access`, INFO) carries request_id, trace_id, parent_span_id, consumer, method,
 route (the template, never the raw path or query), status, outcome and duration_ms. `consumer` is the authenticated
 key's name, or `unknown`. A handler can add `request.state.outcome` (a short bounded word) to it. A request that
 carried a verified end-user token also has `user`, the token's `sub`, last; a line without one has no `user` key at
-all. Health, readiness and metrics paths are not logged.
+all. `request.state.user` may hold a `User`, any object with a string `sub`, or a plain string (the subject); anything
+else adds no `user`, and a subject over 256 characters is cut to 255 plus `…`. Writing the line never fails a request:
+an error gathering the fields, or an exception a handler's `emit` or a filter lets escape, is logged once per kind on
+`warden.fastapi` at WARNING and the response goes out as it was (a formatter error inside a standard-library handler is
+swallowed by `logging` itself, which prints it to stderr). Health, readiness and metrics paths are not logged.
 
 With `registry=` (a prometheus_client CollectorRegistry) `install` also records `<service>_http_requests_total`,
 `<service>_http_request_duration_seconds` and `<service>_auth_failures_total` (see warden.metrics). They are counted in
@@ -31,13 +37,16 @@ from an unhandled exception) is counted too. Without a registry nothing is regis
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import math
 import os
 import re
 import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, NoReturn, overload
 
@@ -56,6 +65,10 @@ if TYPE_CHECKING:
     from warden.user import User, UserTokenVerifier
 
 log = logging.getLogger("warden.keys")
+failure_log = logging.getLogger("warden.fastapi")
+MAX_FAILURE_KINDS = 32
+MAX_LOGGED_SUBJECT = 256  # characters of `user` an access line carries
+TRUNCATED = "\u2026"  # the marker at the end of a cut subject
 
 # No '.' or ':': an id shaped like an IP address would be logged and echoed.
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -75,17 +88,71 @@ UNREADABLE = "unreadable"
 UNAUTHORIZED = "unauthorized"
 FORBIDDEN: AuthFailure = "forbidden"
 USER_REFUSED: AuthFailure = "user_token"
+UNAVAILABLE = "unavailable"
+# The one user-token outcome that is the identity provider's fault and not the caller's (warden.user raises it).
+JWKS_UNAVAILABLE = "user_jwks_unavailable"
+UNAVAILABLE_STATUSES = frozenset({401, 503})
+
+# Set on every dependency `require_user` returns, holding its per-route settings (`UserRoute`), next to USER_GUARD_ATTR.
+USER_ROUTE_ATTR = "_warden_user_route"
+
+MAX_HEADER_NAME = 64
+# Names that fit the `X-` pattern and still may not carry the user token: forwarding and tracing headers every hop
+# reads or writes, method-override and credential-looking names (the service's key is in `Authorization`, and a second
+# credential header name invites confusion).
+_FORBIDDEN_HEADERS = frozenset(
+    {
+        "x-forwarded",
+        "x-real-ip",
+        "x-request-id",
+        "x-correlation-id",
+        "x-amzn-trace-id",
+        "x-cloud-trace-context",
+        "x-http-method-override",
+        "x-authorization",
+        "x-api-key",
+        "x-auth-token",
+    }
+)
+_FORBIDDEN_HEADER_PREFIXES = ("x-forwarded-", "x-b3-", "x-original-")
 
 
 def _refuse(
-    request: HTTPConnection, status: int, detail: str, reason: AuthFailure, *, outcome: str | None = None
+    request: HTTPConnection,
+    status: int,
+    detail: str,
+    reason: AuthFailure,
+    *,
+    outcome: str | None = None,
+    headers: dict[str, str] | None = None,
 ) -> NoReturn:
     """Record why on the request (the middleware counts it, the access line reads the outcome), then raise. `detail`
     is what the caller is told (`unauthorized` or `forbidden`: the service's exception handler shapes the body);
     `outcome`, default the same word, is the more specific one for the access line only."""
     request.state.outcome = outcome or detail
     request.state.auth_failure = reason
-    raise HTTPException(status_code=status, detail=detail)
+    raise HTTPException(status_code=status, detail=detail, headers=headers)
+
+
+def retry_after_seconds(refetch_interval: float) -> int:
+    """What a 503 from `require_user` tells the client to wait: the verifier's `refetch_interval` rounded up to whole
+    seconds, at least 1. The verifier asks the provider again at most once per interval, so a retry sooner than that
+    cannot see a recovered provider. The default interval of 30 s gives 30."""
+    return max(1, math.ceil(refetch_interval))
+
+
+def _refuse_user(request: HTTPConnection, outcome: str, unavailable_status: int, retry_after: int) -> NoReturn:
+    """Refuse a user token: 401, except an unreachable identity provider on a route that asked for 503."""
+    if outcome == JWKS_UNAVAILABLE and unavailable_status == 503:
+        _refuse(
+            request,
+            503,
+            UNAVAILABLE,
+            USER_REFUSED,
+            outcome=outcome,
+            headers={"Retry-After": str(retry_after)},
+        )
+    _refuse(request, 401, UNAUTHORIZED, USER_REFUSED, outcome=outcome)
 
 
 def _stamp(path: Path) -> tuple[str, int, int, int, int]:
@@ -94,6 +161,46 @@ def _stamp(path: Path) -> tuple[str, int, int, int, int]:
     inode and resolved path change even when mtime and size do not."""
     st = path.stat()  # follows symlinks: the target, not the link
     return (os.path.realpath(path), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def check_user_header(name: object) -> str:
+    """`name` as the validated header the user token is read from, or ValueError.
+
+    An allow pattern, not a refuse list: the name must be `X-` followed by one or more dash-separated segments of ASCII
+    letters and digits (`X-User-Token`, `X-Person-Token`; no underscore, no dot), at most 64 characters, compared
+    case-insensitively. Anything else is refused: request-metadata headers (`Referer`, `User-Agent`, `Origin`, `Via`,
+    `Range`, ...) are written in clear text by every proxy and CDN access log, which would expose the token, and nginx
+    drops names with underscores by default, so every request would be a 401. Of the names that fit the pattern these
+    are refused too: `X-Forwarded` and `X-Forwarded-*`, `X-Real-IP`, `X-Request-Id`, `X-Correlation-Id`,
+    `X-Amzn-Trace-Id`, `X-B3-*`, `X-Cloud-Trace-Context`, `X-Original-*`, `X-HTTP-Method-Override`, and the
+    credential-looking `X-Authorization`, `X-Api-Key`, `X-Auth-Token` (the service's key is in `Authorization`).
+    Returns `name` as given."""
+    if not isinstance(name, str) or len(name) > MAX_HEADER_NAME or not _is_x_header(name):
+        raise ValueError(
+            f"header must be `X-` followed by dash-separated letters and digits (no underscore or dot), "
+            f"at most {MAX_HEADER_NAME} characters"
+        )
+    lowered = name.lower()
+    if lowered in _FORBIDDEN_HEADERS or lowered.startswith(_FORBIDDEN_HEADER_PREFIXES):
+        raise ValueError(f"header {name!r} cannot carry the user token: it has a meaning of its own (see the README)")
+    return name
+
+
+def _is_x_header(name: str) -> bool:
+    """`X-` then one or more non-empty segments of ASCII letters and digits, joined by single dashes."""
+    head, _, rest = name.partition("-")
+    segments = rest.split("-")
+    return head.lower() == "x" and all(seg.isascii() and seg.isalnum() for seg in segments)
+
+
+@dataclass(frozen=True, slots=True)
+class UserRoute:
+    """What one `require_user` dependency was built with, for `warden.testing`: the header it reads, the age limit it
+    asks of the verifier and the status it answers an unreachable identity provider with."""
+
+    header: str
+    max_age_s: float | None
+    unavailable_status: int
 
 
 class ServiceAuth:
@@ -237,7 +344,14 @@ class ServiceAuth:
         self._dependencies.add(dependency)
         return dependency
 
-    def require_user(self, verifier: UserTokenVerifier) -> Callable[..., User]:
+    def require_user(
+        self,
+        verifier: UserTokenVerifier,
+        *,
+        max_age_s: float | None = None,
+        unavailable_status: int = 401,
+        header: str = USER_TOKEN_HEADER,
+    ) -> Callable[..., User]:
         """A dependency for a route that acts for an end user: it returns the verified `warden.user.User`.
 
         Use it next to `require(grant)`, never instead of it: it checks who the caller is and who it acts for, not what
@@ -247,36 +361,71 @@ class ServiceAuth:
         2. The key's entry must say `acts_for_users: true`. If it doesn't, the answer is 403 `forbidden`, access-log
            outcome `user_context_not_allowed`, whether or not a user token came with it: a key never granted this
            cannot use it, and is told so rather than silently served as itself.
-        3. The user's token is read from the `X-User-Token` header. Missing, repeated or refused by `verifier` is 401
-           `unauthorized` with a specific access-log outcome (`user_token_missing`, `user_token_expired`, ...). The
-           response body never says which, and the token never reaches a log.
+        3. The user's token is read from `header` (default `X-User-Token`). Missing, repeated or refused by `verifier`
+           is 401 `unauthorized` with a specific access-log outcome (`user_token_missing`, `user_token_expired`, ...).
+           The response body never says which, and the token never reaches a log.
         4. On success `request.state.user` is set, and the access line gains `user` (the token's `sub`).
 
         The user's identity is whatever the *verified token* says. There is no header the calling service can set to
-        name a user, by design (see the threat model in the README)."""
-        from warden.user import UserTokenError  # noqa: PLC0415 - the verifier exists so the extra is installed
+        name a user, by design (see the threat model in the README).
+
+        Per-route options, all keyword-only, all validated when the dependency is built (ValueError):
+
+        * `max_age_s` (default None): refuse a token issued more than this many seconds ago, or with no `iat`
+          (`user_token_too_old`, `user_iat_missing`, both 401). A positive finite number. It is recency, not one-time
+          use: see `UserTokenVerifier.verify` for the exact rule. Use it on the route that wants a freshly signed-in
+          person (revealing a secret) and leave it off the rest.
+        * `unavailable_status` (401 or 503, default 401): what to answer when the identity provider cannot be reached
+          and no cached key can verify the token (outcome `user_jwks_unavailable`). With 503 the body is
+          `{"detail": "unavailable"}` and the response has `Retry-After` set to the verifier's `refetch_interval`
+          rounded up to whole seconds (at least 1; 30 by default); **every other refusal stays 401/403**.
+          503 is for browser-facing routes: a UI that treats 401 as "sign in again" otherwise loops through login for
+          as long as the provider is down. It tells the caller the provider is down, which the caller (an
+          authenticated service) may know anyway, and nothing about the token. The access-line `outcome` and the
+          `auth_failures_total` reason are the same either way.
+        * `header` (default `X-User-Token`, the constant `USER_TOKEN_HEADER`): the request header the token is read
+          from. `X-` followed by dash-separated ASCII letters and digits, at most 64 characters, and not one of
+          the forwarding, tracing, method-override or credential-looking names (see `check_user_header` for the rule
+          and the reason). Only this header is read: a token in `X-User-Token` on a route that names another
+          header is not seen. The name is a deployment choice: a gateway must forward or strip the same name."""
+        # Imported here: the verifier's existence proves the `user` extra is installed.
+        from warden.user import UserTokenError, check_max_age_s  # noqa: PLC0415
+
+        name = check_user_header(header)
+        limit = None if max_age_s is None else check_max_age_s(max_age_s)
+        if (
+            not isinstance(unavailable_status, int)
+            or isinstance(unavailable_status, bool)
+            or unavailable_status not in UNAVAILABLE_STATUSES
+        ):
+            raise ValueError("unavailable_status must be 401 or 503")
+        settings = UserRoute(name, limit, unavailable_status)
+        retry_after = retry_after_seconds(verifier.refetch_interval)
 
         def dependency(
             request: HTTPConnection,
             authorization: Annotated[str | None, Header()] = None,
-            x_user_token: Annotated[str | None, Header(alias=USER_TOKEN_HEADER)] = None,  # for OpenAPI; read below
+            # For OpenAPI only; the value is read below. A default, not Annotated: `name` exists only in this scope and
+            # this module's annotations are strings, which FastAPI resolves in the module's globals.
+            user_token: str | None = Header(default=None, alias=name),
         ) -> User:
             who = self._authenticate(request, authorization)
             if not who.acts_for_users:
                 _refuse(request, 403, FORBIDDEN, "user_context", outcome="user_context_not_allowed")
-            values = request.headers.getlist(USER_TOKEN_HEADER)  # two headers is ambiguous, so it is no credential
+            values = request.headers.getlist(name)  # two headers is ambiguous, so it is no credential
             if not values:
                 _refuse(request, 401, UNAUTHORIZED, USER_REFUSED, outcome="user_token_missing")
             if len(values) != 1:
                 _refuse(request, 401, UNAUTHORIZED, USER_REFUSED, outcome="user_token_malformed")
             try:
-                user = verifier.verify(values[0])
+                user = verifier.verify(values[0], limit)
             except UserTokenError as e:
-                _refuse(request, 401, UNAUTHORIZED, USER_REFUSED, outcome=e.outcome)
+                _refuse_user(request, e.outcome, settings.unavailable_status, retry_after)
             request.state.user = user
             return user
 
         setattr(dependency, USER_GUARD_ATTR, verifier)
+        setattr(dependency, USER_ROUTE_ATTR, settings)
         return dependency
 
     def enforce(self, app: FastAPI, prefix: str = "/v1", public: Iterable[str] = ()) -> None:
@@ -405,6 +554,7 @@ def install(
     not register (the service's own `<service>_auth_failures_total`)."""
     access = logging.getLogger(f"{service}.access")
     quiet = frozenset(unlogged)
+    failures: set[str] = set()  # the access-line failure kinds already warned about, for this install
     metrics = Metrics(service, registry, buckets) if registry is not None else None
 
     @app.middleware("http")
@@ -425,7 +575,7 @@ def install(
             trace.current.reset(token)
             seconds = time.perf_counter() - started
             if request.url.path not in quiet:
-                _log_access(access, request, rid, ctx, status=status, seconds=seconds)
+                _log_access(access, request, rid, ctx, status=status, seconds=seconds, failures=failures)
                 if metrics is not None:
                     metrics.observe(request.method, _route_label(request), status, seconds)
             if metrics is not None and (reason := getattr(request.state, "auth_failure", None)):
@@ -439,9 +589,30 @@ def _route_label(request: Request) -> str:
     return effective_route_path(request.scope) or UNMATCHED
 
 
-def _log_access(
-    access: logging.Logger, request: Request, rid: str, ctx: trace.TraceContext | None, *, status: int, seconds: float
-) -> None:
+def _subject(value: object, failures: set[str]) -> str | None:
+    """The subject to put in the access line from whatever is on `request.state.user`: a str (the subject itself) or an
+    object whose `sub` is a non-empty str (a `warden.user.User`, or a service's own user type, as in 0.4). Anything
+    else is None, and so is a `sub` that cannot be read: a service that keeps its own object there must not break the
+    line, let alone turn its request into a 500. A `sub` that raises is warned about once per exception type. A subject
+    longer than MAX_LOGGED_SUBJECT is cut to that length, ending in an ellipsis."""
+    if not isinstance(value, str):
+        try:
+            value = getattr(value, "sub", None)
+        except Exception as e:  # an arbitrary property: the line is still written, without a user
+            _warn_once(failures, f"user:{type(e).__qualname__}")
+            return None
+    if not isinstance(value, str) or not value:
+        return None
+    # A service's own object can carry any length: the line holds at most MAX_LOGGED_SUBJECT characters, the last of
+    # them a visible marker when the subject was cut. Escaping of control characters happens on this text afterwards.
+    if len(value) > MAX_LOGGED_SUBJECT:
+        return value[: MAX_LOGGED_SUBJECT - 1] + TRUNCATED
+    return value
+
+
+def _access_fields(
+    request: Request, rid: str, ctx: trace.TraceContext | None, *, status: int, seconds: float, failures: set[str]
+) -> dict[str, Any]:
     principal = getattr(request.state, "principal", None)
     fields: dict[str, Any] = {
         "request_id": rid,
@@ -455,8 +626,40 @@ def _log_access(
         "outcome": getattr(request.state, "outcome", None),
         "duration_ms": round(seconds * 1000, 3),
     }
-    if user := getattr(request.state, "user", None):
-        fields["user"] = user.sub  # the verified subject, never the token; a line without a user has no such key
-    # Every string field, whatever its source, is written with control characters escaped: a value a caller can
-    # influence (a subject, a route taken from the scope, a future field) can never start a forged log line.
-    access.info("request", extra={k: escape_unsafe(v) if isinstance(v, str) else v for k, v in fields.items()})
+    if (subject := _subject(getattr(request.state, "user", None), failures)) is not None:
+        fields["user"] = subject  # the verified subject, never the token; a line without a user has no such key
+    return fields
+
+
+def _log_access(
+    access: logging.Logger,
+    request: Request,
+    rid: str,
+    ctx: trace.TraceContext | None,
+    *,
+    status: int,
+    seconds: float,
+    failures: set[str],
+) -> None:
+    """Write the access line. It never raises: this runs in the middleware's `finally`, so anything that escaped would
+    replace the response with a 500. A failure while gathering the fields or while emitting the record is logged once
+    per kind (stage and exception type, no request data) on `warden.fastapi` at WARNING, and the request goes on."""
+    stage = "fields"
+    try:
+        fields = _access_fields(request, rid, ctx, status=status, seconds=seconds, failures=failures)
+        stage = "emit"
+        # Every string field, whatever its source, is written with control characters escaped: a value a caller can
+        # influence (a subject, a route taken from the scope, a future field) can never start a forged log line.
+        access.info("request", extra={k: escape_unsafe(v) if isinstance(v, str) else v for k, v in fields.items()})
+    except Exception as e:  # nothing may escape the middleware's finally
+        _warn_once(failures, f"{stage}:{type(e).__qualname__}")
+
+
+def _warn_once(seen: set[str], kind: str) -> None:
+    """One WARNING per distinct failure kind, at most MAX_FAILURE_KINDS kinds remembered (a bound on memory, not a
+    promise about how many are shown). The warning itself can fail if a handler is broken: that is swallowed too."""
+    if kind in seen or len(seen) >= MAX_FAILURE_KINDS:
+        return
+    seen.add(kind)
+    with contextlib.suppress(Exception):
+        failure_log.warning("access line not written (%s); the request was served normally", kind)
