@@ -82,8 +82,11 @@ def test_a_good_token_gives_a_user(issuer: LocalIssuer, verifier: UserTokenVerif
 def test_username_falls_back_to_sub_and_groups_default_to_empty(
     issuer: LocalIssuer, verifier: UserTokenVerifier
 ) -> None:
-    assert verifier.verify(good(issuer, sub="u-2")) == User("u-2", "u-2", ())
-    assert verifier.verify(good(issuer, sub="u-2", claims={"preferred_username": ""})).username == "u-2"
+    expected = User("u-2", "u-2", ())
+    plain = verifier.verify(good(issuer, sub="u-2"))
+    empty_name = verifier.verify(good(issuer, sub="u-2", claims={"preferred_username": ""}))
+    assert plain == expected
+    assert empty_name.username == "u-2"
 
 
 def test_a_custom_groups_claim(issuer: LocalIssuer, feed: Feed) -> None:

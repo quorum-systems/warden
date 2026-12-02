@@ -179,7 +179,7 @@ class Metrics:
         registered (next to `enforce`); routes added later are not seeded. `codes` are the success codes the routes
         return ("200", or "201" for a create). Mounts, websockets and HEAD/OPTIONS have no method here and are skipped.
         The set is bounded by the app's own routes."""
-        from warden.routes import flatten_app  # noqa: PLC0415 - needs FastAPI, which `Metrics` itself does not
+        from warden.routes import flatten_app  # noqa: PLC0415 - needs FastAPI which `Metrics` itself does not
 
         wanted = tuple(codes)
         for route in flatten_app(app):  # sees through included routers: a route in one is seeded too

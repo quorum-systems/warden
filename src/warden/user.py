@@ -443,8 +443,9 @@ class UserTokenVerifier:
     network call with `fetch(url) -> bytes` (a test fixture, or a client with a proxy or mTLS); `clock` is a monotonic
     clock, injectable for tests. Thread-safe. `verify` may block for up to `timeout` seconds when it has to fetch."""
 
+    # Six positional parameters are the documented signature and the rest are keyword-only knobs: S107 is suppressed.
     def __init__(  # noqa: PLR0917 - positional order is the documented signature
-        self,
+        self,  # NOSONAR(S107)
         issuer: str,
         audience: str,
         jwks_url: str,
@@ -497,7 +498,9 @@ class UserTokenVerifier:
         if not isinstance(token, str) or not token or len(token) > MAX_TOKEN_CHARS:
             raise UserTokenError(_MALFORMED)
         try:
-            header = jwt.get_unverified_header(token)
+            # Only alg and kid are read here to pick the key; every claim goes through jwt.decode with the signature
+            # verified in _claims.
+            header = jwt.get_unverified_header(token)  # NOSONAR(S5659)
         except jwt.PyJWTError:
             raise UserTokenError(_MALFORMED) from None
         alg, kid = header.get("alg"), header.get("kid")

@@ -400,8 +400,9 @@ def test_a_flag_that_is_not_a_boolean_is_refused_not_coerced(bad: object) -> Non
     ],
 )
 def test_every_malformed_map_is_a_value_error(raw: str) -> None:
+    declared = frozenset(DECLARED)
     with pytest.raises(ValueError):  # noqa: PT011 - the contract is the exception type: a reload relies on it
-        HashMap.from_json("bdl", raw, frozenset(DECLARED))
+        HashMap.from_json("bdl", raw, declared)
 
 
 def test_the_helper_finds_user_routes_inside_an_included_router(stack: Stack) -> None:

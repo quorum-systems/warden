@@ -70,7 +70,7 @@ def check_mount(mount: str) -> str:
 
 # One path segment: letters, digits, `_`, `.` and `-`, not starting with `-` (a flag to the vault CLI) or `.` (`.`,
 # `..`, hidden). Checked on the template with `{service}` replaced by a sample name, so it can sit anywhere in it.
-_SEGMENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
+_SEGMENT = re.compile(r"\w[\w.-]*", re.ASCII)
 _SAMPLE_SERVICE = "svc"
 
 
