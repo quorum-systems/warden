@@ -1,6 +1,6 @@
 [project]
 name = "warden"
-version = "0.4.0"
+version = "0.5.0"
 description = "Per-consumer API keys for Quorum services: grant model, server dependency and access log, calling client, and a CLI over a SOPS file synced to Vault."
 requires-python = ">=3.13"
 license = "Apache-2.0"

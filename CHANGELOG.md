@@ -2,6 +2,34 @@
 
 Versions follow semantic versioning. Releases before 0.4.0 are the tags `v0.1.0` to `v0.3.0`.
 
+## 0.5.0
+
+Additive release on 0.4.0: per-route options for end-user tokens, a public contract for `warden.routes`, and one fix. A route that passes none of the new options behaves as in 0.4.0, with the two tightenings listed under Changed.
+
+### Fixed
+
+* **The access line could answer 500.** It read `request.state.user.sub` unguarded, so a service that put a plain string, or any object without a string `sub`, on `request.state.user` got a 500 on every person-token request. The `user` field now takes a `User`, an object with a string `sub` or a plain string, ignores anything else, and is cut to 256 characters (255 plus `…`). Writing the line can no longer fail a request: an error gathering the fields, or an exception a handler's `emit` or a filter on the access logger lets escape, is logged once per kind on `warden.fastapi` at WARNING (stage and exception type, no request data) and the response goes out unchanged. A formatter error inside a standard-library handler is swallowed by `logging` itself (it prints to stderr) and never reaches warden. **warden 0.4.0 is affected.**
+
+### Added
+
+* **Token age.** `UserTokenVerifier.verify(token, max_age_s=None)` and `ServiceAuth.require_user(verifier, max_age_s=)` refuse a token issued more than `max_age_s` seconds ago (`user_token_too_old`) or with no `iat` (`user_iat_missing`), whatever its `exp`. It is recency, not one-time use. The rule (README, End-user context): `max_age_s` is a positive finite number, age is `wall_clock() - iat` on the verifier, an `iat` beyond the leeway is `user_token_not_yet_valid`, one inside it counts as age 0, `age == max_age_s` passes, the leeway is not added. `UserTokenVerifier(..., wall_clock=time.time)` is the clock it is measured on (an injected clock behind the system clock lengthens the window: leave the default in production). `User` gains `iat: int | None = None` as its last field (the floor of the claim, clamped to ±2**62), excluded from `==` and the hash. `LocalIssuer.token` gains `iat=` and `without_iat=`.
+* **503 for an identity-provider outage.** `require_user(verifier, unavailable_status=401)`; with `503` a route answers `user_jwks_unavailable` (and only that) 503 with `{"detail": "unavailable"}` and a `Retry-After` equal to the verifier's `refetch_interval` rounded up (30 by default), so a UI that treats 401 as "sign in again" does not loop through login during an outage. The default is 401. The access-line `outcome` and the metrics reason are unchanged.
+* **Configurable header.** `require_user(verifier, header="X-User-Token")`. The name must match an allow pattern: `X-` then dash-separated ASCII letters and digits (no underscore or dot), at most 64 characters, case-insensitive, and not `X-Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `X-Request-Id`, `X-Correlation-Id`, `X-Amzn-Trace-Id`, `X-B3-*`, `X-Cloud-Trace-Context`, `X-Original-*`, `X-HTTP-Method-Override`, `X-Authorization`, `X-Api-Key` or `X-Auth-Token` (`ValueError`). Request-metadata headers are logged in clear by proxies and CDNs, and nginx drops underscore names, which is why it is a pattern and not a list of bad names. 0.5.0 is unreleased, so this narrows nothing that shipped. `USER_TOKEN_HEADER` stays the default. Only the configured header is read.
+* **`warden.testing`.** `assert_user_routes_guarded(..., header=None)`: each route is probed in the header its `require_user` was built with, `header=` forces one for all; a route with `max_age_s` also gets a stale token and one with no `iat`. A route that declares two different `require_user` dependencies fails the check with a message naming the route, instead of probing one silently.
+* **`warden.routes` is public API** (semver): `flatten_app`, `FlatRoute` (`path`, `methods`, `kind`, `mounts`, `is_mount`, `has_children`, `catch_all`) and `UnknownRouteError`, pinned by a contract test. New: `FlatRoute.dependency_calls()`, the declared dependency callables FastAPI runs for the route. `FlatRoute.dependant` and `FlatRoute.overrides` are not part of the contract, and `__all__` is now exactly the three public names (`flatten_routes`, `effective_route_path`, `in_scope` and `label` stay importable and are internal). Depend on `assert_routes_guarded` for guard checks, not on `FlatRoute`.
+* Draft ADRs for token max-age semantics, 503 for a provider outage and the configurable header (`docs/adrs/drafts/`).
+
+### Changed
+
+* `iat`, when present, must be an int or a float: `true`, `"123"`, `null`, NaN and infinity are `user_claims_invalid` (PyJWT accepted the first two, and so did 0.4.0). No identity provider sends them.
+* The access line's `user` is read from `request.state.user` as described under Fixed; an object whose `sub` is not a non-empty string no longer reaches the log call.
+* The README states that `warden.routes` reads FastAPI and Starlette internals in three places (`effective_route_path`, `_low_priority`, `_mounted_app`) and that failing closed on an unknown entry is the contract.
+
+### Compatibility
+
+* No new required dependency, no change to the key map or the keys file, `warden.user` and `warden.fastapi` import as before.
+* `User(sub, username, groups)` still constructs, and equality is unchanged.
+
 ## 0.4.0
 
 General-purpose release: another organisation can depend on the library and keep its own layout. Every default preserves 0.3 behaviour.

@@ -22,8 +22,10 @@ extra: pytest is the consumer's own (pinning one here would only fight their pin
 * **End-user routes.** `assert_user_routes_guarded(app, issuer=, acting_key=, plain_key=)` sends real requests to every
   route that declares `ServiceAuth.require_user` and checks the refusals (a key without `acts_for_users` is 403; no
   token, wrong issuer, wrong audience, expired, forged `HS256` and `alg: none` are 401) and that a good token is let
-  through, against a `LocalIssuer`: a throwaway identity provider with a locally generated key and no network. Needs
-  the `user` extra (and FastAPI's test client), imported only inside.
+  through, against a `LocalIssuer`: a throwaway identity provider with a locally generated key and no network. Each
+  route is probed in the header its own `require_user` reads (or `header=` for all), and a route built with `max_age_s`
+  is also sent a stale token and one with no `iat`. Needs the `user` extra (and FastAPI's test client), imported only
+  inside.
 * **MCP guard.** `assert_mcp_guarded(server, expected=())` (and `assert_mcp_guarded_async`): the FastMCP server has a
   `warden.mcp.McpGuard`, every tool has a grant and a read-only annotation, no resource or prompt is registered, every
   `expected` tool exists, and an anonymous call to each tool is refused. Needs the `mcp` extra, imported only inside.
@@ -236,9 +238,10 @@ class LocalIssuer:
         verifier = issuer.verifier("https://idp.test/", "my-audience")      # trusts exactly this issuer's key
         token = issuer.token(iss="https://idp.test/", aud="my-audience", sub="u-1", claims={"groups": ["ops"]})
 
-    `token` can also make the bad tokens a verifier must refuse (`alg=`, `lifetime=` negative for an expired one) and
-    `forged_hs256` / `forged_none` build the two classic forgeries by hand, so the test does not depend on a library
-    willing to produce them."""
+    `token` can also make the bad tokens a verifier must refuse (`alg=`, `lifetime=` negative for an expired one,
+    `iat=` for a token issued at a chosen time, `without_iat=True` for one with no issue time) and `forged_hs256` /
+    `forged_none` build the two classic forgeries by hand, so the test does not depend on a library willing to produce
+    them."""
 
     def __init__(self, kid: str = "local-key-1") -> None:
         from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: PLC0415
@@ -273,12 +276,19 @@ class LocalIssuer:
         alg: str = "RS256",
         kid: str | None = None,
         claims: dict[str, Any] | None = None,
+        iat: float | None = None,
+        without_iat: bool = False,
     ) -> str:
-        """A signed token. `lifetime` is seconds until `exp` (negative: already expired); `claims` adds or overrides."""
+        """A signed token. `lifetime` is seconds until `exp` (negative: already expired), counted from now whatever
+        `iat` is, so an old `iat` with the default lifetime is a token `exp` still allows. `iat` is the issue time in
+        seconds since the epoch (an int or a float; default now); `without_iat` leaves the claim out; `claims` adds or
+        overrides anything, including `iat` with a value that is not a number."""
         import jwt  # noqa: PLC0415
 
         now = int(time.time())
-        body: dict[str, Any] = {"iss": iss, "aud": aud, "sub": sub, "iat": now, "exp": now + int(lifetime)}
+        body: dict[str, Any] = {"iss": iss, "aud": aud, "sub": sub, "exp": now + int(lifetime)}
+        if not without_iat:
+            body["iat"] = now if iat is None else iat
         return jwt.encode(body | (claims or {}), self._private, algorithm=alg, headers={"kid": kid or self.kid})
 
     def forged_hs256(self, *, iss: str, aud: str, kid: str | None = None) -> str:
@@ -297,37 +307,55 @@ class LocalIssuer:
         return (head + b"." + body + b".").decode()
 
 
-def _user_guards(dependant: Any) -> list[Any]:
-    """The verifiers of every `require_user` dependency under `dependant`."""
-    from warden.fastapi import USER_GUARD_ATTR  # noqa: PLC0415
+def _user_guards(dependant: Any) -> list[tuple[Any, Any]]:
+    """`(verifier, UserRoute or None)` for each distinct `require_user` dependency under `dependant` (one dependency
+    reached by two paths counts once). A dependency built by hand with only `USER_GUARD_ATTR` has no settings: the
+    defaults apply."""
+    return list(_guards_by_call(dependant).values())
 
-    found = [v for d in dependant.dependencies if (v := getattr(d.call, USER_GUARD_ATTR, None)) is not None]
+
+def _guards_by_call(dependant: Any) -> dict[Any, tuple[Any, Any]]:
+    from warden.fastapi import USER_GUARD_ATTR, USER_ROUTE_ATTR  # noqa: PLC0415
+
+    found: dict[Any, tuple[Any, Any]] = {}
     for d in dependant.dependencies:
-        found += _user_guards(d)
+        if (v := getattr(d.call, USER_GUARD_ATTR, None)) is not None:
+            found.setdefault(d.call, (v, getattr(d.call, USER_ROUTE_ATTR, None)))
+        for call, pair in _guards_by_call(d).items():
+            found.setdefault(call, pair)
     return found
 
 
-def _user_routes(app: FastAPI, prefix: str, public: Iterable[str]) -> list[tuple[Any, Any]]:
-    """`(FlatRoute, verifier)` for each route under `prefix`, not public, that declares a `require_user` dependency."""
-    from warden.routes import flatten_app  # noqa: PLC0415
+def _user_routes(app: FastAPI, prefix: str, public: Iterable[str]) -> list[tuple[Any, Any, Any]]:
+    """`(FlatRoute, verifier, UserRoute or None)` for each route under `prefix`, not public, that declares a
+    `require_user` dependency. A route that declares more than one distinct `require_user` is an error, not a guess:
+    each has its own header and age limit, a good token would have to satisfy all of them, and probing one silently
+    would leave the others unchecked."""
+    from warden.routes import flatten_app, label  # noqa: PLC0415
 
     skip = set(public)
     out = []
     for route in flatten_app(app):  # included routers and mounts are seen through
         keep = route.path.startswith(prefix) and route.path not in skip and not skip.intersection(route.mounts)
-        if keep and route.dependant is not None and (v := _user_guards(route.dependant)):
-            out.append((route, v[0]))
+        if keep and route.dependant is not None and (found := _user_guards(route.dependant)):
+            _check(
+                len(found) == 1,
+                f"{label(route)} declares require_user {len(found)} times: assert_user_routes_guarded checks one "
+                "user dependency per route, so give the route a single require_user or list it in `public` and test "
+                "it yourself",
+            )
+            out.append((route, *found[0]))
     return out
 
 
 class _Probe:
     """One route, called with a key and optionally a user token. Only the status matters."""
 
-    def __init__(self, client: Any, method: str, path: str) -> None:
-        self.client, self.method, self.path = client, method, path
+    def __init__(self, client: Any, method: str, path: str, header: str) -> None:
+        self.client, self.method, self.path, self.header = client, method, path, header
 
     def status(self, key: str, token: str | None) -> int:
-        headers = {"Authorization": f"Bearer {key}"} | ({USER_TOKEN_HEADER: token} if token is not None else {})
+        headers = {"Authorization": f"Bearer {key}"} | ({self.header: token} if token is not None else {})
         code: int = self.client.request(self.method, self.path, headers=headers).status_code
         return code
 
@@ -352,6 +380,7 @@ def assert_user_routes_guarded(
     plain_key: str,
     prefix: str = "/v1",
     public: Iterable[str] = (),
+    header: str | None = None,
 ) -> None:
     """Send real requests to every HTTP route under `prefix` that declares `ServiceAuth.require_user`, and fail, listing
     every finding together, unless the user check does its job on each:
@@ -361,7 +390,12 @@ def assert_user_routes_guarded(
       `alg: none` token: 401 each;
     * `acting_key` with a good token: neither 401 nor 403. This is the control that makes the refusals above mean
       something: if the app's verifier does not trust `issuer` (build it with `issuer.verifier(...)`), everything would
-      be refused and the test would pass for the wrong reason, so this fails instead.
+      be refused and the test would pass for the wrong reason, so this fails instead;
+    * on a route built with `max_age_s`, `acting_key` with a token issued longer ago than that (`exp` still in the
+      future) and one with no `iat`: 401 each.
+
+    The token travels in each route's own `header` (what its `require_user` was built with, `X-User-Token` by default).
+    Pass `header=` to force one name for every route instead (ValueError if it is not a valid user-token header).
 
     `acting_key` must hold every grant of the routes (`*`), and `plain_key` must be a valid key without
     `acts_for_users`; both are plaintext keys whose hashes are in the app's key map. Only refusals are asserted, so no
@@ -369,11 +403,15 @@ def assert_user_routes_guarded(
     vacuously). `public` paths are skipped. Call it on the built production app."""
     from fastapi.testclient import TestClient  # noqa: PLC0415
 
+    from warden.fastapi import check_user_header  # noqa: PLC0415
+
+    forced = None if header is None else check_user_header(header)
     targets = _user_routes(app, prefix, public)
     _check(bool(targets), f"no routes under {prefix} declare ServiceAuth.require_user")
     client = TestClient(app, raise_server_exceptions=False)
     found: list[str] = []
-    for route, verifier in targets:
+    for route, verifier, options in targets:
+        name = forced or (options.header if options is not None else USER_TOKEN_HEADER)
         iss, aud = verifier.issuer, verifier.audience
         good = issuer.token(iss=iss, aud=aud)
         cases: list[tuple[str, str, str | None, int]] = [
@@ -385,9 +423,15 @@ def assert_user_routes_guarded(
             ("an HS256 forgery", acting_key, issuer.forged_hs256(iss=iss, aud=aud), 401),
             ("alg none", acting_key, issuer.forged_none(iss=iss, aud=aud), 401),
         ]
+        if options is not None and options.max_age_s is not None:
+            stale = time.time() - options.max_age_s - 10
+            cases += [
+                ("a token older than max_age_s", acting_key, issuer.token(iss=iss, aud=aud, iat=stale), 401),
+                ("a token with no iat", acting_key, issuer.token(iss=iss, aud=aud, without_iat=True), 401),
+            ]
         path = _PLACEHOLDER.sub("x", route.path)
         for method in sorted(route.methods - {"HEAD", "OPTIONS"}):
-            found += _Probe(client, method, path).findings(cases, (acting_key, good))
+            found += _Probe(client, method, path, name).findings(cases, (acting_key, good))
     _check(not found, "user routes are not guarded: " + "; ".join(found))
 
 

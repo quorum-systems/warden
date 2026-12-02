@@ -8,17 +8,26 @@ included router: `ServiceAuth.enforce` and `warden.testing.assert_routes_guarded
 Every walk over the routes in warden (the guard checks, the test helpers and `Metrics.seed_routes`) now goes through
 `flatten_routes`, so they cannot disagree about what a route is.
 
-`flatten_routes(app.routes)` returns one `FlatRoute` per leaf, with:
+**Public API (semver, from 0.5.0).** Exactly three names are public: `flatten_app(app) -> list[FlatRoute]`, `FlatRoute`
+(the fields and the one method listed below) and `UnknownRouteError`. A change to them follows semantic versioning: a
+field or behaviour documented here is not removed or changed in a patch or minor release. Everything else in this module
+(`flatten_routes`, `effective_route_path`, `in_scope`, `label`, `FlatRoute.dependant` and `FlatRoute.overrides`, the
+`FRONTEND*` constants and every underscore name) is internal: warden's own modules use it, it is not in `__all__`,
+and it can change in any release. To check that routes are guarded, depend on `warden.testing.assert_routes_guarded` or
+`ServiceAuth.enforce`, not on `FlatRoute`: they carry the policy (what counts as a guard, `public`, scope) and
+`FlatRoute` carries only the facts.
+
+`flatten_app(app)` returns one `FlatRoute` per leaf, with:
 
 * the **full public path**: every `include_router(prefix=)`, every `APIRouter(prefix=)` and every `Mount` joined;
 * the **methods** (empty for a websocket or a mount);
 * the **effective dependant**: the endpoint's own dependencies plus those of `APIRouter(dependencies=[...])` at every
   level, `include_router(dependencies=[...])` at every level and the app's own `dependencies`, which is what FastAPI
   runs, so `unguarded_routes` asks the same question the request path answers;
-* the enclosing **mounts**. A `Mount` whose app can list its routes (a mounted FastAPI or Starlette app) is walked with
-  the mount path as prefix, and each route inside is a leaf. A `Mount` whose app cannot list any routes (a raw ASGI app,
-  a static-files app, an empty router) is a leaf of its own with `opaque=True`: it can't be inspected, so it counts as
-  unguarded and is listed unless named in `public`.
+* the enclosing **mounts** (`mounts`). A `Mount` whose app can list its routes (a mounted FastAPI or Starlette app) is
+  walked with the mount path as prefix, and each route inside is a leaf. A `Mount` whose app cannot list any routes (a
+  raw ASGI app, a static-files app, an empty router) is a leaf of its own (`is_mount` true, `has_children` false): it
+  can't be inspected, so it counts as unguarded and is listed unless named in `public`.
 
 **How it reads FastAPI.** It uses `fastapi.routing.iter_route_contexts`, the public iterator that expands included
 routers into per-route contexts (`RouteContext`: `original_route`, `path`, `methods`, and the effective `dependant` by
@@ -50,7 +59,7 @@ whose paths can't be read.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -58,15 +67,8 @@ import fastapi.routing
 from fastapi.routing import APIWebSocketRoute
 from starlette.routing import Mount, Route, WebSocketRoute
 
-__all__ = [
-    "FlatRoute",
-    "UnknownRouteError",
-    "effective_route_path",
-    "flatten_app",
-    "flatten_routes",
-    "in_scope",
-    "label",
-]
+# The public API (see the module docstring) and nothing else. warden's own modules import the other helpers by name.
+__all__ = ["FlatRoute", "UnknownRouteError", "flatten_app"]
 
 # Present in FastAPI releases that keep `include_router` un-expanded; absent in older ones, where `app.routes` is flat.
 _iter_route_contexts: Any = getattr(fastapi.routing, "iter_route_contexts", None)
@@ -84,7 +86,26 @@ class UnknownRouteError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class FlatRoute:
-    """One reachable route: its full public path, its methods, its effective dependant and where it sits."""
+    """One reachable route, as `flatten_app` reports it. **Public from 0.5.0** (semver), the fields below and
+    `dependency_calls`; nothing else on the class is.
+
+    * `path: str`: the full public path, every include prefix, router prefix and mount joined (`/v1/a/b/x`). A mount is
+      its mount path (`/` for the root mount, which Starlette calls `""`); a frontend is its path under its prefix.
+    * `methods: frozenset[str]`: the HTTP methods as the route declares them (FastAPI's `@app.get` is `{"GET"}`, a
+      plain Starlette `Route` also lists `HEAD`), empty for a websocket or a mount. A frontend is `{"GET", "HEAD"}`.
+    * `kind: str`: the route class name (`APIRoute`, `Route`, `WebSocketRoute`, `APIWebSocketRoute`, `Mount`). The
+      value `"Frontend"` is a frontend route. Treat any other value as informational; only `"Mount"` and `"Frontend"`
+      are promised.
+    * `mounts: tuple[str, ...]`: the full paths of the enclosing mounts, outermost first, `()` outside any.
+    * `is_mount: bool`: this entry is a `Mount` itself.
+    * `has_children: bool`: a mount whose routes are listed, so its own routes are separate entries and the mount entry
+      itself is not what answers a request. False for a leaf, and for an opaque mount (a raw ASGI app, static files).
+    * `catch_all: bool`: serves its path and everything below it (a mount, a frontend).
+    * `dependency_calls()`: the callables of the dependencies FastAPI runs for the route, see its docstring.
+
+    Not covered (the names exist and may change or go in any release): `dependant`, FastAPI's own object for the
+    route, and `overrides`, the app's `dependency_overrides`. They are what warden's guard checks read; a downstream
+    that wants the same answers should call `assert_routes_guarded` rather than read them."""
 
     path: str
     methods: frozenset[str]
@@ -95,6 +116,26 @@ class FlatRoute:
     has_children: bool = False  # a mount whose routes are listed: its leaves are judged instead of the mount itself
     catch_all: bool = False  # serves its path and everything below it (a mount, a frontend)
     overrides: Mapping[Any, Any] = field(default_factory=dict)  # `dependency_overrides` of the app that runs it
+
+    def dependency_calls(self) -> tuple[Callable[..., Any], ...]:
+        """The `Depends(...)` callables FastAPI runs for this route, at every depth and in the order it meets them
+        (each once): the endpoint's own, those of every enclosing `APIRouter(dependencies=[...])` and
+        `include_router(dependencies=[...])`, the app's `dependencies`, and what those depend on in turn. Empty for a
+        mount and for any entry FastAPI gives no dependencies. The endpoint function itself is not in it, and neither
+        are `dependency_overrides`: the callables are the declared ones, not their replacements. Header and body
+        parameters are not dependencies and do not appear."""
+        if self.dependant is None:
+            return ()
+        found: dict[Callable[..., Any], None] = {}
+        _collect_calls(self.dependant, found)
+        return tuple(found)
+
+
+def _collect_calls(dependant: Any, found: dict[Callable[..., Any], None]) -> None:
+    for sub in dependant.dependencies:
+        if sub.call is not None:
+            found.setdefault(sub.call)
+        _collect_calls(sub, found)
 
 
 def label(route: FlatRoute) -> str:
