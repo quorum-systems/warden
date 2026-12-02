@@ -19,6 +19,11 @@ extra: pytest is the consumer's own (pinning one here would only fight their pin
 * **Route guard.** `assert_routes_guarded(app, prefix, public)`: every route under the prefix depends on a warden
   `ServiceAuth.require(...)` guard. The same logic as `ServiceAuth.enforce`, usable from a test against a built app, so
   deleting the `enforce` call in app setup is not the only line of defence.
+* **End-user routes.** `assert_user_routes_guarded(app, issuer=, acting_key=, plain_key=)` sends real requests to every
+  route that declares `ServiceAuth.require_user` and checks the refusals (a key without `acts_for_users` is 403; no
+  token, wrong issuer, wrong audience, expired, forged `HS256` and `alg: none` are 401) and that a good token is let
+  through, against a `LocalIssuer`: a throwaway identity provider with a locally generated key and no network. Needs
+  the `user` extra (and FastAPI's test client), imported only inside.
 * **MCP guard.** `assert_mcp_guarded(server, expected=())` (and `assert_mcp_guarded_async`): the FastMCP server has a
   `warden.mcp.McpGuard`, every tool has a grant and a read-only annotation, no resource or prompt is registered, every
   `expected` tool exists, and an anonymous call to each tool is refused. Needs the `mcp` extra, imported only inside.
@@ -27,8 +32,13 @@ extra: pytest is the consumer's own (pinning one here would only fight their pin
 from __future__ import annotations
 
 import asyncio
+import base64
 import datetime as dt
+import hashlib
+import hmac
+import json
 import re
+import time
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from types import ModuleType
@@ -37,10 +47,14 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import yaml
 
+from warden.keys import USER_TOKEN_HEADER
+
 if TYPE_CHECKING:
     from fastapi import FastAPI
     from fastmcp import FastMCP
     from prometheus_client import CollectorRegistry
+
+    from warden.user import UserTokenVerifier
 
 REQUIRED = frozenset({"id", "gap", "owner", "since", "exit"})
 
@@ -187,15 +201,194 @@ def assert_routes_guarded(app: FastAPI, prefix: str = "/v1", public: Iterable[st
     """Every route under `prefix` (every kind: mounts, plain Starlette routes and websockets count) depends on a
     `ServiceAuth.require(...)` guard, on the route, its router or the app, unless its path is in `public`. Fails with
     the list of `METHODS /path` that are open. Also fails if nothing lives under `prefix` (a typo would otherwise pass
-    vacuously) or if a `public` entry matches no route. Call it on the built production app, not a fixture copy."""
+    vacuously) or if a `public` entry matches no route. Call it on the built production app, not a fixture copy.
+    A route that has only `ServiceAuth.require_user` and no `require(grant)` is open here: the user dependency says who
+    the caller acts for, not what the caller may do. `assert_user_routes_guarded` checks the user dependency itself."""
     from warden.fastapi import is_warden_guard, unguarded_routes  # noqa: PLC0415 - keeps FastAPI out of plugin load
+    from warden.routes import flatten_app, in_scope  # noqa: PLC0415
 
-    assert any(getattr(r, "path", "").startswith(prefix) for r in app.routes), f"no routes under {prefix}"
     try:
-        unguarded = unguarded_routes(app, prefix, public, is_warden_guard)
-    except RuntimeError as e:
+        leaves = flatten_app(app)
+        found = any(in_scope(leaf, prefix) for leaf in leaves)
+        unguarded = unguarded_routes(app, prefix, public, is_warden_guard) if found else []
+    except RuntimeError as e:  # includes UnknownRouteError: an entry it can't classify is a failure, never a skip
         raise AssertionError(str(e)) from e
-    assert not unguarded, f"routes under {prefix} without a warden dependency: {', '.join(unguarded)}"
+    _check(found, f"no routes under {prefix}")
+    _check(not unguarded, f"routes under {prefix} without a warden dependency: {', '.join(unguarded)}")
+
+
+# ---- end-user routes ---------------------------------------------------------------------------------------------
+
+_B64 = base64.urlsafe_b64encode
+_PLACEHOLDER = re.compile(r"\{[^}]+\}")
+_HS_SECRET = b"a-shared-secret-an-attacker-could-guess-or-derive"
+
+
+def _segment(obj: dict[str, Any]) -> bytes:
+    return _B64(json.dumps(obj, separators=(",", ":")).encode()).rstrip(b"=")
+
+
+class LocalIssuer:
+    """A throwaway identity provider for tests: an RSA key made here, tokens signed with it, its JWKS as bytes. Nothing
+    touches the network. Needs the `user` extra.
+
+        issuer = LocalIssuer()
+        verifier = issuer.verifier("https://idp.test/", "my-audience")      # trusts exactly this issuer's key
+        token = issuer.token(iss="https://idp.test/", aud="my-audience", sub="u-1", claims={"groups": ["ops"]})
+
+    `token` can also make the bad tokens a verifier must refuse (`alg=`, `lifetime=` negative for an expired one) and
+    `forged_hs256` / `forged_none` build the two classic forgeries by hand, so the test does not depend on a library
+    willing to produce them."""
+
+    def __init__(self, kid: str = "local-key-1") -> None:
+        from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: PLC0415
+
+        self.kid = kid
+        self._private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+    def jwks(self) -> dict[str, Any]:
+        from jwt.algorithms import RSAAlgorithm  # noqa: PLC0415
+
+        jwk = json.loads(RSAAlgorithm.to_jwk(self._private.public_key()))
+        return {"keys": [jwk | {"kid": self.kid, "use": "sig", "alg": "RS256"}]}
+
+    def jwks_bytes(self) -> bytes:
+        return json.dumps(self.jwks()).encode()
+
+    def verifier(self, issuer: str, audience: str, **kwargs: Any) -> UserTokenVerifier:
+        """A `UserTokenVerifier` for `issuer`/`audience` whose JWKS fetch returns this issuer's key, with no network."""
+        from warden.user import UserTokenVerifier  # noqa: PLC0415
+
+        return UserTokenVerifier(
+            issuer, audience, "https://idp.invalid/jwks", fetch=lambda _url: self.jwks_bytes(), **kwargs
+        )
+
+    def token(
+        self,
+        *,
+        iss: str,
+        aud: str | list[str],
+        sub: str = "user-1",
+        lifetime: float = 300,
+        alg: str = "RS256",
+        kid: str | None = None,
+        claims: dict[str, Any] | None = None,
+    ) -> str:
+        """A signed token. `lifetime` is seconds until `exp` (negative: already expired); `claims` adds or overrides."""
+        import jwt  # noqa: PLC0415
+
+        now = int(time.time())
+        body: dict[str, Any] = {"iss": iss, "aud": aud, "sub": sub, "iat": now, "exp": now + int(lifetime)}
+        return jwt.encode(body | (claims or {}), self._private, algorithm=alg, headers={"kid": kid or self.kid})
+
+    def forged_hs256(self, *, iss: str, aud: str, kid: str | None = None) -> str:
+        """An `HS256` token signed with a secret an attacker could know: what an algorithm-confusion attack sends."""
+        now = int(time.time())
+        head = _segment({"alg": "HS256", "typ": "JWT", "kid": kid or self.kid})
+        body = _segment({"iss": iss, "aud": aud, "sub": "attacker", "iat": now, "exp": now + 300})
+        mac = _B64(hmac.new(_HS_SECRET, head + b"." + body, hashlib.sha256).digest()).rstrip(b"=")
+        return (head + b"." + body + b"." + mac).decode()
+
+    def forged_none(self, *, iss: str, aud: str, kid: str | None = None) -> str:
+        """An unsigned token with `alg: none`."""
+        now = int(time.time())
+        head = _segment({"alg": "none", "typ": "JWT", "kid": kid or self.kid})
+        body = _segment({"iss": iss, "aud": aud, "sub": "attacker", "iat": now, "exp": now + 300})
+        return (head + b"." + body + b".").decode()
+
+
+def _user_guards(dependant: Any) -> list[Any]:
+    """The verifiers of every `require_user` dependency under `dependant`."""
+    from warden.fastapi import USER_GUARD_ATTR  # noqa: PLC0415
+
+    found = [v for d in dependant.dependencies if (v := getattr(d.call, USER_GUARD_ATTR, None)) is not None]
+    for d in dependant.dependencies:
+        found += _user_guards(d)
+    return found
+
+
+def _user_routes(app: FastAPI, prefix: str, public: Iterable[str]) -> list[tuple[Any, Any]]:
+    """`(FlatRoute, verifier)` for each route under `prefix`, not public, that declares a `require_user` dependency."""
+    from warden.routes import flatten_app  # noqa: PLC0415
+
+    skip = set(public)
+    out = []
+    for route in flatten_app(app):  # included routers and mounts are seen through
+        keep = route.path.startswith(prefix) and route.path not in skip and not skip.intersection(route.mounts)
+        if keep and route.dependant is not None and (v := _user_guards(route.dependant)):
+            out.append((route, v[0]))
+    return out
+
+
+class _Probe:
+    """One route, called with a key and optionally a user token. Only the status matters."""
+
+    def __init__(self, client: Any, method: str, path: str) -> None:
+        self.client, self.method, self.path = client, method, path
+
+    def status(self, key: str, token: str | None) -> int:
+        headers = {"Authorization": f"Bearer {key}"} | ({USER_TOKEN_HEADER: token} if token is not None else {})
+        code: int = self.client.request(self.method, self.path, headers=headers).status_code
+        return code
+
+    def findings(self, cases: list[tuple[str, str, str | None, int]], control: tuple[str, str]) -> list[str]:
+        found = []
+        for label, key, token, expected in cases:
+            if (got := self.status(key, token)) != expected:
+                found.append(f"{self.method} {self.path} with {label}: expected {expected}, got {got}")
+        if self.status(*control) in (401, 403):
+            found.append(
+                f"{self.method} {self.path}: a good token from the test issuer was refused; "
+                "build the app's verifier with issuer.verifier()"
+            )
+        return found
+
+
+def assert_user_routes_guarded(
+    app: FastAPI,
+    *,
+    issuer: LocalIssuer,
+    acting_key: str,
+    plain_key: str,
+    prefix: str = "/v1",
+    public: Iterable[str] = (),
+) -> None:
+    """Send real requests to every HTTP route under `prefix` that declares `ServiceAuth.require_user`, and fail, listing
+    every finding together, unless the user check does its job on each:
+
+    * `plain_key` (a key without `acts_for_users`) with a valid user token: 403;
+    * `acting_key` with no token, a token for another issuer or audience, an expired one, an `HS256` forgery and an
+      `alg: none` token: 401 each;
+    * `acting_key` with a good token: neither 401 nor 403. This is the control that makes the refusals above mean
+      something: if the app's verifier does not trust `issuer` (build it with `issuer.verifier(...)`), everything would
+      be refused and the test would pass for the wrong reason, so this fails instead.
+
+    `acting_key` must hold every grant of the routes (`*`), and `plain_key` must be a valid key without
+    `acts_for_users`; both are plaintext keys whose hashes are in the app's key map. Only refusals are asserted, so no
+    handler body runs for them. Fails if no route under `prefix` declares the dependency (a typo would otherwise pass
+    vacuously). `public` paths are skipped. Call it on the built production app."""
+    from fastapi.testclient import TestClient  # noqa: PLC0415
+
+    targets = _user_routes(app, prefix, public)
+    _check(bool(targets), f"no routes under {prefix} declare ServiceAuth.require_user")
+    client = TestClient(app, raise_server_exceptions=False)
+    found: list[str] = []
+    for route, verifier in targets:
+        iss, aud = verifier.issuer, verifier.audience
+        good = issuer.token(iss=iss, aud=aud)
+        cases: list[tuple[str, str, str | None, int]] = [
+            ("a key without acts_for_users", plain_key, good, 403),
+            ("no user token", acting_key, None, 401),
+            ("another issuer", acting_key, issuer.token(iss=iss + "-other", aud=aud), 401),
+            ("another audience", acting_key, issuer.token(iss=iss, aud=aud + "-other"), 401),
+            ("an expired token", acting_key, issuer.token(iss=iss, aud=aud, lifetime=-3600), 401),
+            ("an HS256 forgery", acting_key, issuer.forged_hs256(iss=iss, aud=aud), 401),
+            ("alg none", acting_key, issuer.forged_none(iss=iss, aud=aud), 401),
+        ]
+        path = _PLACEHOLDER.sub("x", route.path)
+        for method in sorted(route.methods - {"HEAD", "OPTIONS"}):
+            found += _Probe(client, method, path).findings(cases, (acting_key, good))
+    _check(not found, "user routes are not guarded: " + "; ".join(found))
 
 
 # ---- MCP guard ---------------------------------------------------------------------------------------------------

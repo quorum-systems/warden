@@ -45,12 +45,17 @@ jobs:
           set -eu
           uv build -q -o dist
           wheel="$(ls dist/*.whl)"
-          for pair in client:client:fastapi server:fastapi:httpx mcp:mcp:fastapi; do
+          for pair in client:client:fastapi server:fastapi:httpx mcp:mcp:fastapi user:user:fastapi; do
             extra="${pair%%:*}"; rest="${pair#*:}"; module="${rest%%:*}"; absent="${rest#*:}"
             uv venv -q "/tmp/x-${extra}"
             VIRTUAL_ENV="/tmp/x-${extra}" uv pip install -q "${wheel}[${extra}]"
             "/tmp/x-${extra}/bin/python" -I -c "import sys, warden.${module}; assert '${absent}' not in sys.modules, '${extra} pulled in ${absent}'"
           done
+          # warden.user without its extra must fail at import, and the message must name the extra to install
+          uv venv -q /tmp/x-bare
+          VIRTUAL_ENV=/tmp/x-bare uv pip install -q "${wheel}"
+          if out="$(/tmp/x-bare/bin/python -I -c 'import warden.user' 2>&1)"; then echo "warden.user imported without the user extra"; exit 1; fi
+          case "${out}" in *"warden[user]"*) ;; *) echo "ImportError does not name the extra: ${out}"; exit 1 ;; esac
       - name: Publish
         if: startsWith(github.ref, 'refs/tags/v')
         env:

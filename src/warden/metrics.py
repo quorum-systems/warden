@@ -58,8 +58,14 @@ from prometheus_client import CollectorRegistry, Counter, Histogram
 if TYPE_CHECKING:
     from fastapi import FastAPI
 
-AuthFailure = Literal["missing", "unknown", "forbidden"]
-AUTH_FAILURES: tuple[str, ...] = get_args(AuthFailure)
+    from warden.fastapi import ServiceAuth
+
+AuthFailure = Literal["missing", "unknown", "forbidden", "user_token", "user_context"]
+# Seeded at 0 from startup. The two user reasons are not: a service without end-user tokens keeps exactly the three
+# series it always had, and one that uses them calls `Metrics.seed_user_reasons()`.
+AUTH_FAILURES: tuple[str, ...] = get_args(AuthFailure)[:3]
+USER_AUTH_FAILURES: tuple[str, ...] = get_args(AuthFailure)[3:]
+RELOAD_RESULTS: tuple[str, ...] = ("reloaded", "failed", "unreadable")
 
 # The literal for a request that matched no route (a 404): one label value, however many paths callers probe.
 UNMATCHED = "unmatched"
@@ -96,6 +102,9 @@ class Metrics:
         if service in installed:
             installed.pop(service).unregister()
         self._registry = registry
+        self._service = service
+        self._reloads: Counter | None = None
+        self._watching: weakref.WeakSet[ServiceAuth] = weakref.WeakSet()
         self.requests = Counter(
             f"{service}_http_requests_total",
             "HTTP requests by method, matched route template ('unmatched' for none) and numeric status code.",
@@ -126,8 +135,9 @@ class Metrics:
 
     def unregister(self) -> None:
         """Take this install's collectors off its registry."""
-        for collector in (self.requests, self.duration, self.auth_failures):
-            self._registry.unregister(collector)
+        for collector in (self.requests, self.duration, self.auth_failures, self._reloads):
+            if collector is not None:
+                self._registry.unregister(collector)
 
     def observe(self, method: str, route: str, status: int, seconds: float) -> None:
         self.requests.labels(method if method in _METHODS else OTHER_METHOD, route, str(status)).inc()
@@ -136,21 +146,49 @@ class Metrics:
     def auth_failure(self, reason: str) -> None:
         self.auth_failures.labels(reason).inc()
 
+    def seed_user_reasons(self) -> None:
+        """Create the end-user refusal reasons (`user_token`, `user_context`) at 0, for a service that uses
+        `ServiceAuth.require_user`. Left out of the default so a service without user tokens exports what it always
+        did."""
+        for reason in USER_AUTH_FAILURES:
+            self.auth_failures.labels(reason).inc(0)
+
+    def watch_keys(self, auth: ServiceAuth) -> None:
+        """Count the key map's reloads in `<service>_key_reloads_total{result}`, all created at 0: `reloaded`; `failed`
+        (a changed file did not parse or validate, the previous map stays in force); `unreadable` (the file could not
+        be read or is missing, retried every interval). Only a service that calls this exports the series. Alert on
+        `increase(...{result=~"failed|unreadable"}[15m]) > 0`."""
+        if self._reloads is None:
+            self._reloads = Counter(
+                f"{self._service}_key_reloads_total",
+                "Reloads of the API key map from its file: reloaded, failed (invalid content) or unreadable.",
+                ["result"],
+                registry=self._registry,
+            )
+            for result in RELOAD_RESULTS:
+                self._reloads.labels(result).inc(0)
+        if auth in self._watching:  # watching twice would count every reload twice
+            return
+        self._watching.add(auth)
+        counter = self._reloads
+        auth.add_reload_listener(lambda result: counter.labels(result).inc())
+
     def seed_routes(self, app: FastAPI, prefix: str = "/v1", codes: Iterable[str] = ("200",)) -> None:
         """Create `(method, route, code)` at 0 for every HTTP route under `prefix`, plus its duration series, so a
         route that has not been called yet already exports 0 rather than nothing. Call it after every route is
         registered (next to `enforce`); routes added later are not seeded. `codes` are the success codes the routes
         return ("200", or "201" for a create). Mounts, websockets and HEAD/OPTIONS have no method here and are skipped.
         The set is bounded by the app's own routes."""
+        from warden.routes import flatten_app  # noqa: PLC0415 - needs FastAPI, which `Metrics` itself does not
+
         wanted = tuple(codes)
-        for route in app.routes:
-            path = getattr(route, "path", "")
-            if not path.startswith(prefix):
+        for route in flatten_app(app):  # sees through included routers: a route in one is seeded too
+            if route.catch_all or not route.path.startswith(prefix):  # a mount or frontend has no per-route series
                 continue
-            for method in sorted(set(getattr(route, "methods", None) or ()) - _SKIP_METHODS):
+            for method in sorted(route.methods - _SKIP_METHODS):
                 for code in wanted:
-                    self.requests.labels(method, path, code).inc(0)
-                self.duration.labels(path)
+                    self.requests.labels(method, route.path, code).inc(0)
+                self.duration.labels(route.path)
 
 
 # registry -> service -> the McpMetrics installed there; apart from `_installed` so an HTTP-only install is untouched.
