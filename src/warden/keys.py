@@ -32,6 +32,7 @@ import re
 import secrets
 import unicodedata
 from dataclasses import dataclass
+from dataclasses import replace as dc_replace
 from typing import Any
 
 from warden import grants as g
@@ -80,6 +81,14 @@ class Key:
     grants: str
     previous: str | None = None
     acts_for_users: bool = False
+
+    def retired(self) -> Key:
+        """This key with its previous (mid-rotation) token dropped."""
+        return dc_replace(self, previous=None)
+
+    def edited(self, grants: str, acts_for_users: bool) -> Key:
+        """This key with new grants and user-forwarding flag; the token and any previous token are kept."""
+        return dc_replace(self, grants=grants, acts_for_users=acts_for_users)
 
     def doc(self) -> dict[str, str | bool]:
         d: dict[str, str | bool] = {"name": self.name, "token": self.token}

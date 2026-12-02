@@ -26,7 +26,6 @@ import argparse
 import os
 import subprocess
 import sys
-from dataclasses import replace
 from pathlib import Path
 
 from warden import config, sops, sync
@@ -165,9 +164,7 @@ def _declare(a: argparse.Namespace, keys: list[Key]) -> None:
 def _retire(a: argparse.Namespace, keys: list[Key], by_name: dict[str, int]) -> None:
     if a.name not in by_name or keys[by_name[a.name]].previous is None:
         raise ValueError(f"{a.name!r} isn't mid-rotation")
-    # dataclasses.replace returns a Key (mypy strict checks it): Sonar S5655 misreads the call and is suppressed.
-    retired = replace(keys[by_name[a.name]], previous=None)  # NOSONAR(S5655)
-    _save(a.file, by_name[a.name], retired, _rule(_settings(a)))
+    _save(a.file, by_name[a.name], keys[by_name[a.name]].retired(), _rule(_settings(a)))
     print(f"Retired the previous token of {a.name}. Run `warden sync --apply` to publish.")
 
 
@@ -225,8 +222,7 @@ def _edit(a: argparse.Namespace, kf: KeysFile, keys: list[Key], by_name: dict[st
     if a.cmd == "grants":
         if old is None:
             raise ValueError(f"no consumer {a.name!r}")
-        edited = replace(old, grants=a.grants, acts_for_users=acts)  # NOSONAR(S5655) a Key; Sonar misreads replace
-        _save(a.file, by_name[a.name], edited, rule)
+        _save(a.file, by_name[a.name], old.edited(a.grants, acts), rule)
     else:
         key = _issued(a, kf, old, acts)
         _save(a.file, by_name.get(a.name, len(keys)), key, rule)
