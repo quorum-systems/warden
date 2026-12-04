@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e  # v10.4.1
         with:
-          version: 0.13.10
+          version: 0.13.11
           enable-cache: true
       - name: sops and age (the CLI tests run the real binaries)
         env:
