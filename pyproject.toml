@@ -39,7 +39,7 @@ warden = "warden.cli:main"
 warden = "warden.testing"
 
 [dependency-groups]
-dev = ["fastapi==0.165.2", "fastmcp==4.2.7", "prometheus-client==0.26.0", "httpx==0.29.0", "pyjwt[crypto]==2.15.1", "pytest==9.2.0", "ruff==0.17.6", "mypy==1.20.2", "types-pyyaml"]
+dev = ["fastapi==0.166.0", "fastmcp==4.2.7", "prometheus-client==0.26.0", "httpx==0.29.0", "pyjwt[crypto]==2.15.1", "pytest==9.2.0", "ruff==0.17.6", "mypy==1.20.2", "types-pyyaml"]
 
 [build-system]
 requires = ["hatchling"]
